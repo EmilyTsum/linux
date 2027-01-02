@@ -261,6 +261,8 @@ void iomfb_v27_edr_complete(struct apple_dcp *dcp, bool shown)
 	dcp->edr_sdr = dcp->edr_previous.sdr;
 	dcp->edr_sent = dcp->edr_previous.sent;
 	dcp->edr_restart |= dcp->edr_previous.restart;
+	if (dcp->edr_previous.policy_pending)
+		atomic_set_release(&dcp->edr_policy_pending, 1);
 	apple_panel_publish_headroom(dcp, true);
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if ((tx && tx->backlight_failed) || READ_ONCE(dcp->edr_bl_off) ||

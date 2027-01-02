@@ -1548,8 +1548,10 @@ struct apple_dcp {
 	/* Last requested surface ratio and registered notification target. */
 	u32 fp16_hm;
 	u32 fp16_max_hm;
+	bool fp16_attr_created;
 	bool fp16_max_attr_created;
 	struct device *fp16_kdev;
+	struct list_head fp16_node;
 	u32 edr_hm;
 	u32 edr_sdr;
 	bool edr_restart;
@@ -1557,11 +1559,13 @@ struct apple_dcp {
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
+	atomic_t edr_policy_pending;
+	u8 edr_policy_retries;
 	/* The queued v27 swap can be refused after its gain was prepared. */
 	struct {
 		u32 hm, sdr;
 		u8 retries;
-		bool sent, restart, pending;
+		bool sent, restart, pending, policy_pending;
 	} edr_previous;
 	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
 	bool edr_wind_down;
@@ -2687,6 +2691,10 @@ bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old
 		       const struct drm_display_mode *new);
 extern bool fw27_panel_p3_passthrough;
 extern int notify_clients_form;
+u32 dcp_panel_edr_max_headroom_milli(void);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_edr_parse_max_headroom_milli(const char *val, u32 *out);
+#endif
 
 /*
  * Desktop 26.x swaps that the watchdog follows: adaptive ones, and those on a
@@ -2732,6 +2740,12 @@ static inline u32 dcp_edr_effective_policy(const struct dcp_panel *panel)
 {
 	return dcp_edr_policy_limit(panel->edr_ceiling, panel->edr_from_sdr,
 				    READ_ONCE(panel->edr_policy_limit));
+}
+
+static inline bool dcp_edr_backlight_needed(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->edr_ramping) || READ_ONCE(dcp->edr_wind_down) ||
+	       atomic_read(&dcp->edr_policy_pending) != 0;
 }
 
 /*

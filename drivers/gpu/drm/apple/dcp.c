@@ -843,6 +843,63 @@ MODULE_PARM_DESC(fw27_panel_p3_passthrough,
 		 "FW27 internal panel: pass untagged SDR through as P3-D65 for native P3 desktops (default: off)");
 
 /*
+ * Runtime policy cap for experimental SDR-range panel EDR headroom, in
+ * thousandths of SDR white (0: default 2000; 1000..8000: explicit cap).
+ * Native EDR / mini-LED panels ignore this override and use their full
+ * hardware ceiling.
+ */
+static u32 panel_edr_max_headroom_milli;
+
+u32 dcp_panel_edr_max_headroom_milli(void)
+{
+	return READ_ONCE(panel_edr_max_headroom_milli);
+}
+
+VISIBLE_IF_KUNIT int dcp_edr_parse_max_headroom_milli(const char *val, u32 *out)
+{
+	u32 v;
+	int ret;
+
+	ret = kstrtou32(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v && (v < DCP_EDR_UNITY || v > DCP_EDR_SDR_CEILING_MAX))
+		return -EINVAL;
+	*out = v;
+	return 0;
+}
+
+static int dcp_panel_edr_max_headroom_set(const char *val,
+					  const struct kernel_param *kp)
+{
+	u32 v;
+	int ret;
+
+	ret = dcp_edr_parse_max_headroom_milli(val, &v);
+	if (ret)
+		return ret;
+	if (READ_ONCE(panel_edr_max_headroom_milli) == v)
+		return 0;
+	WRITE_ONCE(panel_edr_max_headroom_milli, v);
+	apple_panel_edr_policy_changed();
+	return 0;
+}
+
+static int dcp_panel_edr_max_headroom_get(char *buffer,
+					  const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%u\n", READ_ONCE(panel_edr_max_headroom_milli));
+}
+
+static const struct kernel_param_ops panel_edr_max_headroom_ops = {
+	.set = dcp_panel_edr_max_headroom_set,
+	.get = dcp_panel_edr_max_headroom_get,
+};
+module_param_cb(panel_edr_max_headroom_milli, &panel_edr_max_headroom_ops, NULL, 0644);
+MODULE_PARM_DESC(panel_edr_max_headroom_milli,
+		 "Experimental SDR-range panel EDR max headroom in milliunits (0=default 2000, 1000..8000)");
+
+/*
  * update_notify_clients_dcp (A031 on H17P, A033 on H17G) form in the H17
  * client-open sequence:
  *    0 client numbers in the first slots, 9 states (default)
@@ -1852,7 +1909,8 @@ static void dcp_panel_edr_limits(struct apple_dcp *dcp, const struct dcp_panel_a
 	panel->edr_from_sdr = true;
 	panel->edr_min_q16 = adt->lmin_product;
 	WRITE_ONCE(panel->edr_policy_limit,
-		   dcp_edr_policy_limit(panel->edr_ceiling, true, 0));
+		   dcp_edr_policy_limit(panel->edr_ceiling, true,
+					dcp_panel_edr_max_headroom_milli()));
 	WRITE_ONCE(panel->peak_nits, maximum);
 	dev_dbg(dcp->dev, "panel EDR limited to SDR maximum of %u nits\n", maximum);
 }

@@ -2697,6 +2697,10 @@ static struct apple_dcp *v27_sdr_panel(struct kunit *test)
 	dcp->edr_sent = false;
 	dcp_panel_init_edr(dcp, &v27_sdr_adt, 1);
 	KUNIT_ASSERT_TRUE(test, dcp->panel.edr_from_sdr);
+	WRITE_ONCE(dcp->panel.edr_policy_limit,
+		   dcp_edr_policy_limit(dcp->panel.edr_ceiling,
+					dcp->panel.edr_from_sdr, 0));
+	apple_panel_publish_max_headroom(dcp);
 	return dcp;
 }
 
@@ -2960,6 +2964,106 @@ static void v27_sdr_edr_policy_limit_test(struct kunit *test)
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, 2000U);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_ramping);
 	iomfb_v27_edr_complete(dcp, true);
+}
+
+static void v27_sdr_edr_runtime_param_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct apple_dcp *native = v27_edr_test_dcp(test);
+	const struct dcp_swap_v27 *s = &dcp->present_v27.swap;
+	const struct dcp_surface *p = &dcp->present_v27.surf[0].base;
+	u32 parsed = 0;
+
+	v27_surface_fixture(native, &native->swap.h17p);
+	native->panel.hdr_allowed = true;
+
+	/* Pure parameter parser validates boundaries without touching global state. */
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("0", &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("1000", &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed, 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("2000", &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed, 2000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("8000", &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed, 8000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("1", &parsed), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("999", &parsed), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("8001", &parsed), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("-1", &parsed), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_edr_parse_max_headroom_milli("abc", &parsed), -EINVAL);
+
+	/* Raising per-DCP policy cap to 5000 ramps smoothly up to 5.0x at 100 nits. */
+	WRITE_ONCE(dcp->panel.edr_policy_limit, 5000);
+	apple_panel_publish_max_headroom(dcp);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(dcp), 5000U);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_max_hm, 5000U);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(native), 16000U);
+	for (int i = 0; i < 32; i++) {
+		v27_sdr_edr_step(dcp, 100, !i);
+		iomfb_v27_edr_complete(dcp, true);
+		if (!dcp->edr_ramping)
+			break;
+	}
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 5000U);
+
+	/* Lowering per-DCP policy cap to 1500 ramps smoothly down without snapping. */
+	WRITE_ONCE(dcp->panel.edr_policy_limit, 1500);
+	atomic_set_release(&dcp->edr_policy_pending, 1);
+	/* Static screen with completed ramp still requests a backlight present. */
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
+	KUNIT_EXPECT_TRUE(test, dcp_edr_backlight_needed(dcp));
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(dcp), 1500U);
+	v27_sdr_edr_step(dcp, 100, false);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->edr_policy_pending), 0);
+	KUNIT_EXPECT_LT(test, dcp->edr_hm, 5000U);
+	KUNIT_EXPECT_GT(test, dcp->edr_hm, 1500U);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_ramping);
+	/* Failed submit restores edr_policy_pending for the retry tick. */
+	iomfb_v27_edr_complete(dcp, false);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->edr_policy_pending), 1);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 5000U);
+	for (int i = 0; i < 32; i++) {
+		v27_sdr_edr_step(dcp, 100, false);
+		iomfb_v27_edr_complete(dcp, true);
+		if (!dcp->edr_ramping)
+			break;
+	}
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 1500U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->edr_policy_pending), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_edr_backlight_needed(dcp));
+
+	/* Registration sync picks up an already-set policy override cleanly. */
+	apple_panel_sync_policy_limit(dcp, 3500);
+	apple_panel_publish_max_headroom(dcp);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(dcp), 3500U);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_max_hm, 3500U);
+	apple_panel_sync_policy_limit(native, 3500);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(native), 16000U);
+
+	/* Explicit 8000 cap exercises the full physical 8.0x ceiling at low SDR white. */
+	WRITE_ONCE(dcp->panel.edr_policy_limit, 8000);
+	for (int i = 0; i < 40; i++) {
+		v27_sdr_edr_step(dcp, 2, !i);
+		iomfb_v27_edr_complete(dcp, true);
+		if (!dcp->edr_ramping)
+			break;
+	}
+	KUNIT_EXPECT_EQ(test, p->unk_num, 8000U);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, dcp_binary64_ratio(16, 1));
+
+	/* 1000 (1.0x) is valid, keeps hdr_allowed intact, and ramps down to unity. */
+	WRITE_ONCE(dcp->panel.edr_policy_limit, 1000);
+	KUNIT_EXPECT_TRUE(test, dcp->panel.hdr_allowed);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(dcp), 1000U);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(native), 16000U);
+	for (int i = 0; i < 48; i++) {
+		v27_sdr_edr_step(dcp, 100, false);
+		iomfb_v27_edr_complete(dcp, true);
+		if (!dcp->edr_ramping)
+			break;
+	}
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
 }
 
 static void v27_sdr_edr_restart_test(struct kunit *test)
@@ -6842,6 +6946,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_sdr_edr_cursor_test),
 	KUNIT_CASE(v27_sdr_edr_gain_test),
 	KUNIT_CASE(v27_sdr_edr_policy_limit_test),
+	KUNIT_CASE(v27_sdr_edr_runtime_param_test),
 	KUNIT_CASE(v27_sdr_edr_restart_test),
 	KUNIT_CASE(v27_sdr_edr_reject_test),
 	KUNIT_CASE(v27_panel_edr_reference_test),

@@ -58,6 +58,9 @@ prefix = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;
+typedef struct {int counter;} atomic_t;
+static inline int atomic_read(const atomic_t *v) {return v->counter;}
+static inline void atomic_set_release(atomic_t *v,int i) {v->counter=i;}
 #define U16_MAX 65535U
 #define READ_ONCE(x) (x)
 #define min(a,b) ((a)<(b)?(a):(b))
@@ -93,7 +96,8 @@ struct apple_dcp {
  struct {bool pending;} present_state_h17p;
  u32 edr_hm,edr_sdr;
  bool edr_sent,edr_restart,edr_bl_off,edr_wind_down,edr_ramping,s2r_scanout_hold;
- struct {u32 hm,sdr;u8 retries;bool sent,restart,pending;} edr_previous;
+ atomic_t edr_policy_pending;
+ struct {u32 hm,sdr;u8 retries;bool sent,restart,pending,policy_pending;} edr_previous;
  struct {int lock;bool stopped,backlight_queued;struct iomfb_transaction *active;
   struct delayed_work timeout,backlight_retry,edr_tick;struct work_struct work;
   struct list_head pending,dropped;int opaque_x_state,callback_count;
@@ -186,10 +190,11 @@ int main(void) {
  /* A refused gain-only step has no slider retry to rely on. */
  init(&d);
  t=(struct iomfb_transaction){.release=release};d.iomfb.active=&t;
- d.edr_previous.pending=true;d.edr_previous.hm=2000;
+ d.edr_previous.pending=true;d.edr_previous.policy_pending=true;d.edr_previous.hm=2000;
  reject(&d);
  assert(!t.backlight_failed&&!delay&&edr_delay==DCP_BL_RETRY_BASE_MS);
  assert(d.edr_ramping&&d.edr_previous.retries==1&&published==2000);
+ assert(atomic_read(&d.edr_policy_pending)==1);
  init(&d);
  for(unsigned i=0;i<4;i++) {
   reserve(&d,&t);delay=0;reject(&d);assert(delay==(i<3?(100U<<i):0));

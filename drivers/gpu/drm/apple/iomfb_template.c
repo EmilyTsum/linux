@@ -541,6 +541,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	bool restart = dcp->edr_restart;
 	bool edr = dcp->output_edr;
 	bool wind_down = READ_ONCE(dcp->edr_wind_down);
+	bool policy_pending = false;
 	ktime_t now = ktime_get();
 	s64 us;
 	u64 bri, limit;
@@ -553,6 +554,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		dcp->edr_previous.sdr = prev_sdr;
 		dcp->edr_previous.sent = dcp->edr_sent;
 		dcp->edr_previous.restart = restart;
+		dcp->edr_previous.policy_pending = false;
 		dcp->edr_previous.pending = true;
 		sdr = min(sdr, dcp->panel.peak_nits * DCP_BL_NIT);
 		if (!sdr && carries)
@@ -579,21 +581,38 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	 * arrived while the panel was still blanked (0 nits, e.g. s2idle wake),
 	 * then ramp from 1.0.
 	 */
+	/*
+	 * Consume edr_policy_pending before reading edr_policy_limit so a
+	 * concurrent parameter update can never be cleared without being read.
+	 */
+	policy_pending = atomic_xchg(&dcp->edr_policy_pending, 0) != 0;
 	policy = dcp_edr_effective_policy(&dcp->panel);
 	if (restart && (READ_ONCE(dcp->edr_bl_off) || edr)) {
 		dcp_edr_unity_v27(dcp, swap, edr, sdr);
 		dcp->edr_step = now;
 		if (READ_ONCE(dcp->edr_bl_off)) {
 			dcp->edr_restart = true;
-		} else if (edr &&
-			   min(dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
-					      dcp->panel.edr_ceiling),
-			       policy) > DCP_EDR_UNITY) {
-			WRITE_ONCE(dcp->edr_ramping, true);
-			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
-					 usecs_to_jiffies(DCP_EDR_HOLDOFF_US));
+			if (policy_pending)
+				atomic_set_release(&dcp->edr_policy_pending, 1);
+		} else {
+			if (policy_pending) {
+				dcp->edr_previous.policy_pending = true;
+				WRITE_ONCE(dcp->edr_policy_retries, 0);
+			}
+			if (edr &&
+			    min(dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
+					       dcp->panel.edr_ceiling),
+				policy) > DCP_EDR_UNITY) {
+				WRITE_ONCE(dcp->edr_ramping, true);
+				mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
+						 usecs_to_jiffies(DCP_EDR_HOLDOFF_US));
+			}
 		}
 		return;
+	}
+	if (policy_pending) {
+		dcp->edr_previous.policy_pending = true;
+		WRITE_ONCE(dcp->edr_policy_retries, 0);
 	}
 	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
 			     dcp->panel.edr_ceiling);

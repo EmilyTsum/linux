@@ -2238,6 +2238,7 @@ static DEVICE_ATTR_RO(capture_indicator);
  * notification with removal even when the pipe is temporarily unrouted.
  */
 static DEFINE_MUTEX(apple_headroom_lock);
+static LIST_HEAD(apple_headroom_panels);
 
 u32 apple_panel_max_headroom(const struct apple_dcp *dcp)
 {
@@ -2317,41 +2318,90 @@ void apple_panel_publish_max_headroom(struct apple_dcp *dcp)
 	mutex_unlock(&apple_headroom_lock);
 }
 
+VISIBLE_IF_KUNIT void apple_panel_sync_policy_limit(struct apple_dcp *dcp,
+						    u32 override_milli)
+{
+	if (!dcp || !dcp->panel.edr_from_sdr || !dcp->panel.edr_ceiling)
+		return;
+	WRITE_ONCE(dcp->panel.edr_policy_limit,
+		   dcp_edr_policy_limit(dcp->panel.edr_ceiling, true,
+					override_milli));
+}
+
+void apple_panel_edr_policy_changed(void)
+{
+	struct apple_dcp *dcp;
+	u32 override_milli = dcp_panel_edr_max_headroom_milli();
+
+	mutex_lock(&apple_headroom_lock);
+	list_for_each_entry(dcp, &apple_headroom_panels, fp16_node) {
+		if (!dcp->panel.edr_from_sdr || !dcp->panel.hdr_allowed)
+			continue;
+		apple_panel_sync_policy_limit(dcp, override_milli);
+		apple_panel_publish_max_headroom_locked(dcp);
+		WRITE_ONCE(dcp->edr_policy_retries, 0);
+		atomic_set_release(&dcp->edr_policy_pending, 1);
+		if (!READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->quiescing) &&
+		    !READ_ONCE(dcp->edr_bl_off) && !READ_ONCE(dcp->edr_wind_down) &&
+		    READ_ONCE(dcp->mode_state.valid) && !READ_ONCE(dcp->edr_restart) &&
+		    (READ_ONCE(dcp->output_edr) || READ_ONCE(dcp->edr_hm) > DCP_EDR_UNITY) &&
+		    dcp->iomfb.edr_tick.work.func)
+			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick, 0);
+	}
+	mutex_unlock(&apple_headroom_lock);
+}
+
 static void apple_headroom_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
-	bool max_created = false;
+	bool hm_created = false, max_created = false;
 
-	if (!dcp || device_create_file(connector->kdev, &dev_attr_fp16_headroom_milli))
+	if (!dcp)
 		return;
+	if (device_create_file(connector->kdev, &dev_attr_fp16_headroom_milli))
+		dev_warn(connector->kdev, "Failed to create fp16_headroom_milli sysfs attr\n");
+	else
+		hm_created = true;
 	if (device_create_file(connector->kdev, &dev_attr_fp16_max_headroom_milli))
 		dev_warn(connector->kdev, "Failed to create fp16_max_headroom_milli sysfs attr\n");
 	else
 		max_created = true;
 	mutex_lock(&apple_headroom_lock);
+	/* Re-sync policy limit under lock to close bind vs. runtime-set race. */
+	apple_panel_sync_policy_limit(dcp, dcp_panel_edr_max_headroom_milli());
 	WRITE_ONCE(dcp->fp16_max_hm, apple_panel_max_headroom(dcp));
+	dcp->fp16_attr_created = hm_created;
 	dcp->fp16_max_attr_created = max_created;
-	dcp->fp16_kdev = connector->kdev;
+	dcp->fp16_kdev = (hm_created || max_created) ? connector->kdev : NULL;
+	if (!dcp->fp16_node.next)
+		INIT_LIST_HEAD(&dcp->fp16_node);
+	if (list_empty(&dcp->fp16_node))
+		list_add(&dcp->fp16_node, &apple_headroom_panels);
 	mutex_unlock(&apple_headroom_lock);
 }
 
 static void apple_headroom_unregister(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
-	bool remove_max = false;
+	bool remove_hm = false, remove_max = false;
 
 	if (!dcp)
 		return;
 	mutex_lock(&apple_headroom_lock);
 	if (dcp->fp16_kdev == connector->kdev) {
 		dcp->fp16_kdev = NULL;
+		remove_hm = dcp->fp16_attr_created;
 		remove_max = dcp->fp16_max_attr_created;
+		dcp->fp16_attr_created = false;
 		dcp->fp16_max_attr_created = false;
 	}
+	if (dcp->fp16_node.next && !list_empty(&dcp->fp16_node))
+		list_del_init(&dcp->fp16_node);
 	mutex_unlock(&apple_headroom_lock);
 	if (remove_max)
 		device_remove_file(connector->kdev, &dev_attr_fp16_max_headroom_milli);
-	device_remove_file(connector->kdev, &dev_attr_fp16_headroom_milli);
+	if (remove_hm)
+		device_remove_file(connector->kdev, &dev_attr_fp16_headroom_milli);
 }
 
 static int apple_connector_late_register(struct drm_connector *connector)

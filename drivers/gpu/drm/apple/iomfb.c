@@ -10065,8 +10065,7 @@ static void iomfb_backlight_start(struct apple_dcp *dcp,
 	bool have_surface = false;
 	unsigned int i;
 
-	if ((!dcp_backlight_pending(dcp) && !READ_ONCE(dcp->edr_ramping) &&
-	     !READ_ONCE(dcp->edr_wind_down)) ||
+	if ((!dcp_backlight_pending(dcp) && !dcp_edr_backlight_needed(dcp)) ||
 	    !READ_ONCE(dcp->mode_state.valid) || !scanout ||
 	    !dcp->connector || !dcp->connector->connected)
 		return;
@@ -10105,19 +10104,27 @@ static void iomfb_backlight_release(struct iomfb_transaction *transaction)
 	kfree(transaction);
 }
 
-static void iomfb_backlight_kick(struct apple_dcp *dcp)
+static int iomfb_backlight_try_kick(struct apple_dcp *dcp)
 {
 	struct iomfb_transaction *transaction;
+	int ret;
 
 	transaction = kzalloc_obj(*transaction);
 	if (!transaction)
-		return;
+		return -ENOMEM;
 	transaction->start = iomfb_backlight_start;
 	transaction->release = iomfb_backlight_release;
 	transaction->brightness_only = true;
 	transaction->presentation = true;
-	if (iomfb_queue(dcp, transaction))
+	ret = iomfb_queue(dcp, transaction);
+	if (ret)
 		kfree(transaction);
+	return ret;
+}
+
+static void iomfb_backlight_kick(struct apple_dcp *dcp)
+{
+	(void)iomfb_backlight_try_kick(dcp);
 }
 
 struct iomfb_clear {
@@ -10235,9 +10242,29 @@ static void iomfb_edr_tick(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					  iomfb.edr_tick);
+	bool ramping = READ_ONCE(dcp->edr_ramping);
+	bool policy = atomic_read(&dcp->edr_policy_pending) != 0;
+	int ret;
 
-	if (READ_ONCE(dcp->edr_ramping))
-		iomfb_backlight_kick(dcp);
+	if (!ramping && !policy)
+		return;
+	ret = iomfb_backlight_try_kick(dcp);
+	if (!ret) {
+		WRITE_ONCE(dcp->edr_policy_retries, 0);
+		return;
+	}
+	if ((ret == -EAGAIN || ret == -EBUSY || ret == -EALREADY) &&
+	    (READ_ONCE(dcp->edr_ramping) || atomic_read(&dcp->edr_policy_pending)) &&
+	    !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->quiescing) &&
+	    !READ_ONCE(dcp->edr_bl_off) && !READ_ONCE(dcp->edr_wind_down)) {
+		u8 retries = READ_ONCE(dcp->edr_policy_retries);
+
+		if (retries < 8) {
+			WRITE_ONCE(dcp->edr_policy_retries, retries + 1);
+			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
+					 usecs_to_jiffies(DCP_EDR_TICK_US));
+		}
+	}
 }
 
 /*
@@ -10256,19 +10283,20 @@ void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
 	    !dcp_has_panel(dcp) || !iomfb_uses_queue(dcp) ||
 	    READ_ONCE(dcp->crashed))
 		return;
+	/* Block concurrent runtime policy ticks before cancelling edr_tick. */
+	WRITE_ONCE(dcp->edr_wind_down, true);
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if (dcp->iomfb.edr_tick.work.func)
 		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
-	/* A queued ramp step would exclude the final brightness-only swap. */
-	if (dcp->panel.edr_from_sdr && (dcp->output_edr || dcp->edr_hm) &&
+	/* A queued ramp or final PQ->SDR swap may still be in flight. */
+	if (dcp->panel.edr_from_sdr &&
 	    iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		dev_warn(dcp->dev, "V27 EDR ramp did not settle before power-off\n");
-		return;
+		goto out;
 	}
 	if (dcp->edr_restart ||
 	    (dcp->edr_hm <= DCP_EDR_UNITY && !dcp->edr_sent))
-		return;
-	WRITE_ONCE(dcp->edr_wind_down, true);
+		goto out;
 	/* Keep unity requested across a refused final step on a global backlight. */
 	do {
 		iomfb_backlight_kick(dcp);
@@ -10278,6 +10306,7 @@ void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
 		}
 	} while (dcp->panel.edr_from_sdr && dcp->edr_hm > DCP_EDR_UNITY &&
 		 ++retries <= DCP_BL_RETRY_MAX);
+out:
 	WRITE_ONCE(dcp->edr_wind_down, false);
 }
 
