@@ -2239,6 +2239,13 @@ static DEVICE_ATTR_RO(capture_indicator);
  */
 static DEFINE_MUTEX(apple_headroom_lock);
 
+u32 apple_panel_max_headroom(const struct apple_dcp *dcp)
+{
+	if (!dcp || !dcp->panel.hdr_allowed || !dcp->panel.edr_ceiling)
+		return DCP_EDR_UNITY;
+	return dcp_edr_effective_policy(&dcp->panel);
+}
+
 static ssize_t fp16_headroom_milli_show(struct device *kdev,
 					struct device_attribute *attr, char *buf)
 {
@@ -2250,6 +2257,19 @@ static ssize_t fp16_headroom_milli_show(struct device *kdev,
 	return sysfs_emit(buf, "%u\n", READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY);
 }
 static DEVICE_ATTR_RO(fp16_headroom_milli);
+
+static ssize_t fp16_max_headroom_milli_show(struct device *kdev,
+					    struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || dcp != apple_connector_panel_dcp(connector))
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(dcp->fp16_max_hm) ?: apple_panel_max_headroom(dcp));
+}
+static DEVICE_ATTR_RO(fp16_max_headroom_milli);
 
 void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled)
 {
@@ -2276,13 +2296,41 @@ void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled)
 	mutex_unlock(&apple_headroom_lock);
 }
 
+static void apple_panel_publish_max_headroom_locked(struct apple_dcp *dcp)
+{
+	u32 hm = apple_panel_max_headroom(dcp);
+
+	lockdep_assert_held(&apple_headroom_lock);
+	if (READ_ONCE(dcp->fp16_max_hm) == hm)
+		return;
+	WRITE_ONCE(dcp->fp16_max_hm, hm);
+	if (dcp->fp16_kdev && dcp->fp16_max_attr_created)
+		sysfs_notify(&dcp->fp16_kdev->kobj, NULL, "fp16_max_headroom_milli");
+}
+
+void apple_panel_publish_max_headroom(struct apple_dcp *dcp)
+{
+	if (!dcp || !iomfb_v27_linear_fp16(dcp, true))
+		return;
+	mutex_lock(&apple_headroom_lock);
+	apple_panel_publish_max_headroom_locked(dcp);
+	mutex_unlock(&apple_headroom_lock);
+}
+
 static void apple_headroom_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+	bool max_created = false;
 
 	if (!dcp || device_create_file(connector->kdev, &dev_attr_fp16_headroom_milli))
 		return;
+	if (device_create_file(connector->kdev, &dev_attr_fp16_max_headroom_milli))
+		dev_warn(connector->kdev, "Failed to create fp16_max_headroom_milli sysfs attr\n");
+	else
+		max_created = true;
 	mutex_lock(&apple_headroom_lock);
+	WRITE_ONCE(dcp->fp16_max_hm, apple_panel_max_headroom(dcp));
+	dcp->fp16_max_attr_created = max_created;
 	dcp->fp16_kdev = connector->kdev;
 	mutex_unlock(&apple_headroom_lock);
 }
@@ -2290,13 +2338,19 @@ static void apple_headroom_register(struct drm_connector *connector)
 static void apple_headroom_unregister(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+	bool remove_max = false;
 
 	if (!dcp)
 		return;
 	mutex_lock(&apple_headroom_lock);
-	if (dcp->fp16_kdev == connector->kdev)
+	if (dcp->fp16_kdev == connector->kdev) {
 		dcp->fp16_kdev = NULL;
+		remove_max = dcp->fp16_max_attr_created;
+		dcp->fp16_max_attr_created = false;
+	}
 	mutex_unlock(&apple_headroom_lock);
+	if (remove_max)
+		device_remove_file(connector->kdev, &dev_attr_fp16_max_headroom_milli);
 	device_remove_file(connector->kdev, &dev_attr_fp16_headroom_milli);
 }
 

@@ -17,6 +17,8 @@
  */
 #define DCP_EDR_UNITY		1000U
 #define DCP_EDR_STEP_UP		1047U	/* x1000 per swap */
+#define DCP_EDR_SDR_DEFAULT_MAX	(2 * DCP_EDR_UNITY)
+#define DCP_EDR_SDR_CEILING_MAX	(8 * DCP_EDR_UNITY)
 
 /*
  * A firmware 27 panel's ramp, from a macOS 27 DCP trace on the M5 Pro: the
@@ -80,8 +82,23 @@ static inline u32 dcp_edr_sdr_ceiling(u32 maximum, u32 lmin, u32 lmax)
 
 	if (maximum <= 50 || maximum > 10000 || !lmin || lmin >= peak || lmax < peak)
 		return 0;
-	ceiling = dcp_edr_target(peak, lmin, 8 * DCP_EDR_UNITY);
+	ceiling = dcp_edr_target(peak, lmin, DCP_EDR_SDR_CEILING_MAX);
 	return ceiling > DCP_EDR_UNITY ? ceiling : 0;
+}
+
+/*
+ * Effective headroom policy limit for a panel, x1000.  Native EDR panels use
+ * their full physical ceiling; experimental SDR-range panels default to 2.0x
+ * to preserve dark-level fidelity on conventional backlights unless overridden.
+ */
+static inline u32 dcp_edr_policy_limit(u32 ceiling, bool from_sdr, u32 override_milli)
+{
+	if (!ceiling)
+		return 0;
+	if (!from_sdr)
+		return ceiling;
+	return clamp_t(u32, override_milli ? override_milli : DCP_EDR_SDR_DEFAULT_MAX,
+		       DCP_EDR_UNITY, ceiling);
 }
 
 /*

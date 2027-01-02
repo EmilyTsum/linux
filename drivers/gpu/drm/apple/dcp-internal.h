@@ -395,6 +395,8 @@ struct dcp_panel {
 	u32 peak_nits;
 	/// EDR headroom ceiling x1000 (0: the panel has no EDR headroom)
 	u32 edr_ceiling;
+	/// Effective EDR policy limit x1000 (per-DCP, accessed with READ_ONCE/WRITE_ONCE)
+	u32 edr_policy_limit;
 	/// calibrated colour target from the raw ADT; NULL if not given
 	const struct dcp_color_space *color_target;
 	/// panel gamut parsed from the raw ADT; UNSPECIFIED if absent
@@ -1545,6 +1547,8 @@ struct apple_dcp {
 	 */
 	/* Last requested surface ratio and registered notification target. */
 	u32 fp16_hm;
+	u32 fp16_max_hm;
+	bool fp16_max_attr_created;
 	struct device *fp16_kdev;
 	u32 edr_hm;
 	u32 edr_sdr;
@@ -2722,6 +2726,12 @@ static inline bool dcp_panel_edr_supported(struct apple_dcp *dcp)
 {
 	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
 	       dcp->panel.edr_ceiling && READ_ONCE(dcp->panel.peak_nits);
+}
+
+static inline u32 dcp_edr_effective_policy(const struct dcp_panel *panel)
+{
+	return dcp_edr_policy_limit(panel->edr_ceiling, panel->edr_from_sdr,
+				    READ_ONCE(panel->edr_policy_limit));
 }
 
 /*

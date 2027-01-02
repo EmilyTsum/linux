@@ -14,3 +14,16 @@ Description:
 		An unrouted panel may return ENODEV. Userspace must tolerate
 		missing feedback and must not rely on it for frame timing.
 		See Documentation/gpu/apple-dcp-panel-colorimetry.rst.
+
+What:		/sys/class/drm/card<N>-eDP-<M>/fp16_max_headroom_milli
+Date:		January 2027
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only on internal connectors with FP16_LINEAR_IN_PQ.
+		The decimal integer gives the effective maximum EDR headroom
+		policy limit in thousandths of reference white (1000 when HDR
+		is not offered, 2000 by default on experimental SDR-range
+		panels, or the full hardware ceiling on native EDR panels).
+
+		Poll for POLLPRI and read again from offset zero to track
+		runtime policy changes. An unrouted panel may return ENODEV.

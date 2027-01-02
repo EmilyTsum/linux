@@ -134,6 +134,8 @@ static_assert(offsetof(struct dcp_swap_v27, edr_scale) == 0x37e);
 static_assert(offsetof(struct dcp_swap_v27, edr_headroom) == 0x3e6);
 
 void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled);
+u32 apple_panel_max_headroom(const struct apple_dcp *dcp);
+void apple_panel_publish_max_headroom(struct apple_dcp *dcp);
 bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr);
 bool iomfb_v27_primary_pq(const struct dcp_swap_submit_req_v27 *req);
 void iomfb_v27_edr_complete(struct apple_dcp *dcp, bool shown);

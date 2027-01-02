@@ -2892,7 +2892,7 @@ static void v27_sdr_edr_gain_test(struct kunit *test)
 	const struct dcp_swap_v27 *s = &wire->swap;
 	u64 peak = dcp_binary64_ratio(500, 1);
 
-	/* One frame followed by brightness replays. */
+	/* One frame followed by brightness replays: default SDR-range policy cap is 2.0x. */
 	for (int i = 0; i < 32; i++) {
 		v27_sdr_edr_step(dcp, 100, !i);
 		KUNIT_EXPECT_LE(test, s->brightness_nits, peak);
@@ -2905,24 +2905,20 @@ static void v27_sdr_edr_gain_test(struct kunit *test)
 		if (!dcp->edr_ramping)
 			break;
 	}
-	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 5000U);
-	KUNIT_EXPECT_EQ(test, s->brightness_nits, peak);
-	KUNIT_EXPECT_EQ(test, s->bl_limit, peak);
+	KUNIT_EXPECT_EQ(test, dcp->panel.edr_ceiling, 8000U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_SDR_DEFAULT_MAX);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, dcp_binary64_ratio(200, 1));
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_edr);
 	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.surf[0].base.unk_num, 0U);
 
 	dcp->swap.h17p.surf[0].base.format = DCP_FORMAT_AhGR;
-	v27_sdr_edr_step(dcp, 140, true);
-	KUNIT_EXPECT_EQ(test, p->unk_num, 3571U);
+	v27_sdr_edr_step(dcp, 300, true);
+	KUNIT_EXPECT_EQ(test, p->unk_num, 1666U);
 	KUNIT_EXPECT_EQ(test, s->bl_limit, peak);
 	iomfb_v27_edr_complete(dcp, true);
-	v27_sdr_edr_step(dcp, 63, true);
-	KUNIT_EXPECT_EQ(test, p->unk_num, 7936U);
-	KUNIT_EXPECT_LE(test, s->brightness_nits, peak);
-	iomfb_v27_edr_complete(dcp, true);
 	v27_sdr_edr_step(dcp, 2, true);
-	KUNIT_EXPECT_EQ(test, p->unk_num, 8000U);
-	KUNIT_EXPECT_EQ(test, s->brightness_nits, dcp_binary64_ratio(16, 1));
+	KUNIT_EXPECT_EQ(test, p->unk_num, DCP_EDR_SDR_DEFAULT_MAX);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, dcp_binary64_ratio(4, 1));
 	KUNIT_EXPECT_FALSE(test, s->bl_flags[1]);
 	iomfb_v27_edr_complete(dcp, true);
 	v27_sdr_edr_step(dcp, 500, true);
@@ -2932,6 +2928,38 @@ static void v27_sdr_edr_gain_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->brightness_nits, peak);
 	KUNIT_EXPECT_EQ(test, s->bl_limit, peak);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_ramping);
+}
+
+static void v27_sdr_edr_policy_limit_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct apple_dcp *native = v27_edr_test_dcp(test);
+
+	KUNIT_EXPECT_EQ(test, dcp_edr_policy_limit(0, true, 0), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_policy_limit(8000, true, 0), 2000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_policy_limit(8000, true, 5000), 5000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_policy_limit(8000, true, 1000), 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_policy_limit(1500, true, 0), 1500U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_policy_limit(16000, false, 2000), 16000U);
+
+	/* Experimental SDR-range panel publishes 2000; native XDR stays 16000. */
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(dcp), 2000U);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_max_hm, 2000U);
+	v27_surface_fixture(native, &native->swap.h17p);
+	native->panel.hdr_allowed = true;
+	apple_panel_publish_max_headroom(native);
+	KUNIT_EXPECT_EQ(test, apple_panel_max_headroom(native), 16000U);
+	KUNIT_EXPECT_EQ(test, native->fp16_max_hm, 16000U);
+
+	/* When cur > policy target with cap >= cur, ramp smoothly down instead of snapping. */
+	dcp->edr_hm = 5000;
+	dcp->edr_sent = true;
+	dcp->edr_sdr = 100 * DCP_BL_NIT;
+	v27_sdr_edr_step(dcp, 100, false);
+	KUNIT_EXPECT_LT(test, dcp->edr_hm, 5000U);
+	KUNIT_EXPECT_GT(test, dcp->edr_hm, 2000U);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_ramping);
+	iomfb_v27_edr_complete(dcp, true);
 }
 
 static void v27_sdr_edr_restart_test(struct kunit *test)
@@ -6813,6 +6841,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_hdr_offer_test),
 	KUNIT_CASE(v27_sdr_edr_cursor_test),
 	KUNIT_CASE(v27_sdr_edr_gain_test),
+	KUNIT_CASE(v27_sdr_edr_policy_limit_test),
 	KUNIT_CASE(v27_sdr_edr_restart_test),
 	KUNIT_CASE(v27_sdr_edr_reject_test),
 	KUNIT_CASE(v27_panel_edr_reference_test),

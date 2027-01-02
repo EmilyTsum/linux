@@ -1817,6 +1817,8 @@ static void dcp_panel_edr_limits(struct apple_dcp *dcp, const struct dcp_panel_a
 	panel->edr_ceiling = dcp_edr_ceiling(adt->edr_potential_headroom);
 	panel->edr_from_sdr = false;
 	panel->edr_min_q16 = 0;
+	WRITE_ONCE(panel->edr_policy_limit,
+		   dcp_edr_policy_limit(panel->edr_ceiling, false, 0));
 	/* Desktop 26.x supplies its own peak in res_max_panel_brightness(). */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		return;
@@ -1849,6 +1851,8 @@ static void dcp_panel_edr_limits(struct apple_dcp *dcp, const struct dcp_panel_a
 		return;
 	panel->edr_from_sdr = true;
 	panel->edr_min_q16 = adt->lmin_product;
+	WRITE_ONCE(panel->edr_policy_limit,
+		   dcp_edr_policy_limit(panel->edr_ceiling, true, 0));
 	WRITE_ONCE(panel->peak_nits, maximum);
 	dev_dbg(dcp->dev, "panel EDR limited to SDR maximum of %u nits\n", maximum);
 }
@@ -1864,6 +1868,7 @@ VISIBLE_IF_KUNIT void dcp_panel_init_edr(struct apple_dcp *dcp,
 	if (panel->edr_ceiling && !panel->hdr_allowed)
 		dev_info(dcp->dev, "HDR on the built-in panel isn't offered: %s\n",
 			 mode ? "firmware cannot clear layer-0 SDR curve" : "panel_hdr=0");
+	apple_panel_publish_max_headroom(dcp);
 }
 
 /*

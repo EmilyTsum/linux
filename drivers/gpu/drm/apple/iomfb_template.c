@@ -536,7 +536,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 					  struct dcp_swap_v27 *swap,
 					  bool carries, u32 sdr)
 {
-	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, next;
+	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, policy, next;
 	u32 prev_sdr = dcp->edr_sdr;
 	bool restart = dcp->edr_restart;
 	bool edr = dcp->output_edr;
@@ -579,14 +579,16 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	 * arrived while the panel was still blanked (0 nits, e.g. s2idle wake),
 	 * then ramp from 1.0.
 	 */
+	policy = dcp_edr_effective_policy(&dcp->panel);
 	if (restart && (READ_ONCE(dcp->edr_bl_off) || edr)) {
 		dcp_edr_unity_v27(dcp, swap, edr, sdr);
 		dcp->edr_step = now;
 		if (READ_ONCE(dcp->edr_bl_off)) {
 			dcp->edr_restart = true;
 		} else if (edr &&
-			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
-					  dcp->panel.edr_ceiling) > DCP_EDR_UNITY) {
+			   min(dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
+					      dcp->panel.edr_ceiling),
+			       policy) > DCP_EDR_UNITY) {
 			WRITE_ONCE(dcp->edr_ramping, true);
 			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
 					 usecs_to_jiffies(DCP_EDR_HOLDOFF_US));
@@ -596,7 +598,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
 			     dcp->panel.edr_ceiling);
 	if (edr)
-		target = cap;
+		target = min(cap, policy);
 	dcp->edr_sdr = sdr;
 	if (cur == target && !carries && !restart && dcp->edr_sent == edr &&
 	    (!dcp->panel.edr_from_sdr || prev_sdr == sdr))
