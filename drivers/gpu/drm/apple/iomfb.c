@@ -6336,18 +6336,6 @@ static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
 	       (!dcp_has_panel(dcp) || dcp->desktop);
 }
 
-/*
- * A firmware 13.5, desktop 26.x, or firmware 27 panel with EDR headroom
- * (dcp_panel_edr()) keeps its SDR link and shows PQ content as EDR, given
- * the panel's peak (ADT LmaxProduct on 13.5/27, res_max_panel_brightness()
- * on desktop 26.x).
- */
-static bool dcp_panel_edr_supported(struct apple_dcp *dcp)
-{
-	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
-	       dcp->panel.edr_ceiling && READ_ONCE(dcp->panel.peak_nits);
-}
-
 /* The state of the connector on @crtc that @commit sets up. */
 static const struct drm_connector_state *
 dcp_crtc_connector_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -9738,6 +9726,7 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 		transaction->backlight_reserved = false;
 		transaction->backlight_failed = true;
 	}
+	iomfb_v27_edr_complete(dcp, false);
 }
 
 /*
@@ -9852,6 +9841,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (dcp_is_ext26(dcp))
 		shown = true;
+	iomfb_v27_edr_complete(dcp, shown);
 	slots = shown ? iomfb_present_slots_h17p(dcp, swap_id) : 0;
 	/* Displayed on both engines of a pair (dcp_peer_frame_complete_v27()) */
 	peer = dcp->iomfb.sent_swap_id == swap_id ? dcp->iomfb.sent_peer : 0;
@@ -10260,6 +10250,8 @@ static void iomfb_edr_tick(struct work_struct *work)
  */
 void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
 {
+	unsigned int retries = 0;
+
 	if (!dcp || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
 	    !dcp_has_panel(dcp) || !iomfb_uses_queue(dcp) ||
 	    READ_ONCE(dcp->crashed))
@@ -10267,13 +10259,25 @@ void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if (dcp->iomfb.edr_tick.work.func)
 		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	/* A queued ramp step would exclude the final brightness-only swap. */
+	if (dcp->panel.edr_from_sdr && (dcp->output_edr || dcp->edr_hm) &&
+	    iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
+		dev_warn(dcp->dev, "V27 EDR ramp did not settle before power-off\n");
+		return;
+	}
 	if (dcp->edr_restart ||
 	    (dcp->edr_hm <= DCP_EDR_UNITY && !dcp->edr_sent))
 		return;
 	WRITE_ONCE(dcp->edr_wind_down, true);
-	iomfb_backlight_kick(dcp);
-	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500)))
-		dev_warn(dcp->dev, "V27 EDR wind-down did not settle\n");
+	/* Keep unity requested across a refused final step on a global backlight. */
+	do {
+		iomfb_backlight_kick(dcp);
+		if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
+			dev_warn(dcp->dev, "V27 EDR wind-down did not settle\n");
+			break;
+		}
+	} while (dcp->panel.edr_from_sdr && dcp->edr_hm > DCP_EDR_UNITY &&
+		 ++retries <= DCP_BL_RETRY_MAX);
 	WRITE_ONCE(dcp->edr_wind_down, false);
 }
 

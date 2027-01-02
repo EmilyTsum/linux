@@ -1791,6 +1791,57 @@ void dcp_panel_read_dimensions(struct apple_dcp *dcp, struct device_node *panel_
 		dcp->panel.height_mm = dcp->panel.adj_height_mm;
 }
 
+static int panel_hdr = -1;
+module_param(panel_hdr, int, 0444);
+MODULE_PARM_DESC(panel_hdr,
+		 "Offer HDR on the built-in panel: -1 when firmware can clear the layer-0 SDR curve (default), 0 never, 1 force HDR and allow unused SDR backlight range on compatible v27 panels");
+
+VISIBLE_IF_KUNIT void dcp_panel_init_edr(struct apple_dcp *dcp,
+					 const struct dcp_panel_adt *adt, int mode)
+{
+	struct dcp_panel *panel = &dcp->panel;
+	u32 maximum = dcp->brightness.maximum;
+	u32 peak = adt->lmax_product >> 16;
+
+	panel->edr_ceiling = dcp_edr_ceiling(adt->edr_potential_headroom);
+	panel->edr_from_sdr = false;
+	panel->edr_min_q16 = 0;
+	/* Desktop 26.x supplies its own peak in res_max_panel_brightness(). */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+		return;
+
+	WRITE_ONCE(panel->peak_nits, 0);
+	if (panel->edr_ceiling) {
+		if ((dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+		     dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+		     dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+		     dcp->fw_compat == DCP_FIRMWARE_M4) &&
+		    peak > maximum && peak <= 10000) {
+			dev_dbg(dcp->dev, "panel peak luminance %u nits (ADT)\n", peak);
+			WRITE_ONCE(panel->peak_nits, peak);
+		}
+		return;
+	}
+
+	/*
+	 * A conventional backlight has no native EDR rating. Only opt in
+	 * with the queued A458 surface divisor and A120 curve readback.
+	 * Never override an explicit headroom limit or infer one from the
+	 * difference between the product rating and the slider maximum.
+	 */
+	if (mode <= 0 || adt->has_edr_headroom || panel->has_mini_led ||
+	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp_has_panel(dcp) ||
+	    !iomfb_uses_queue(dcp) || !iomfb_v27_linear_fp16(dcp, true))
+		return;
+	panel->edr_ceiling = dcp_edr_sdr_ceiling(maximum, adt->lmin_product, adt->lmax_product);
+	if (!panel->edr_ceiling)
+		return;
+	panel->edr_from_sdr = true;
+	panel->edr_min_q16 = adt->lmin_product;
+	WRITE_ONCE(panel->peak_nits, maximum);
+	dev_dbg(dcp->dev, "panel EDR limited to SDR maximum of %u nits\n", maximum);
+}
+
 /*
  * Every internal panel gets an identity, so userspace can tell it apart and
  * keep per-display settings such as its brightness.  The identity state is
@@ -1841,30 +1892,7 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "panel ADT: no known colour gamut, EDID primaries default to Display P3\n");
 	dcp->panel.gamut = ret ? DCP_PANEL_GAMUT_UNSPECIFIED : panel.gamut;
 	dcp->panel.color_target = dcp_panel_color_target(dcp->panel.gamut);
-	/*
-	 * Whether the panel has EDR headroom at all is the machine's to say: an
-	 * XDR panel's backlight node carries EDRPotentialHeadroom above 1.0, an
-	 * SDR panel none.  Without it the panel gets no peak, so it shows no PQ
-	 * content as EDR and offers userspace no HDR (dcp_panel_edr()).
-	 */
-	dcp->panel.edr_ceiling = dcp_edr_ceiling(panel.edr_potential_headroom);
-	/*
-	 * Firmware 13.5, 14.7, M4 (26.6.2) and 27 report no peak (desktop 26.x:
-	 * res_max_panel_brightness()).  The ADT's LmaxProduct gives it (1600
-	 * nits on XDR panels).  Only a peak above the SDR range gives headroom.
-	 */
-	if (dcp->panel.edr_ceiling &&
-	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
-	     dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
-	     dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
-	     dcp->fw_compat == DCP_FIRMWARE_M4)) {
-		u32 peak = panel.lmax_product >> 16;
-
-		if (peak > dcp->brightness.maximum && peak <= 10000) {
-			dev_dbg(dcp->dev, "panel peak luminance %u nits (ADT)\n", peak);
-			WRITE_ONCE(dcp->panel.peak_nits, peak);
-		}
-	}
+	dcp_panel_init_edr(dcp, &panel, panel_hdr);
 	dev_dbg(dcp->dev, "panel ADT: %s, panel node %s, dimensions %ux%u mm\n",
 		 ret ? "unavailable" : "parsed", panel.found ? "present" : "absent",
 		 dcp->panel.width_mm, dcp->panel.height_mm);
@@ -2042,7 +2070,7 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 		metadata.bt2020_rgb = true;
 		metadata.max_luminance = dcp->panel.peak_nits << 16;
 		metadata.max_fall = metadata.max_luminance;
-		metadata.min_luminance = 0;
+		metadata.min_luminance = dcp->panel.edr_min_q16;
 	}
 	/* Its range reaches the lowest rate the panel paces. */
 	metadata.vrr_min_hz = dcp_panel_paced_min(dcp, modes, count);
@@ -5653,11 +5681,6 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 	return dcp && (iomfb_is_m4(dcp) || dcp_v27_idle_cache_supported(dcp));
 }
 
-static int panel_hdr = -1;
-module_param(panel_hdr, int, 0444);
-MODULE_PARM_DESC(panel_hdr,
-		 "Offer HDR on the built-in panel: -1 when firmware can clear the layer-0 SDR curve (default), 0 never, 1 on every panel with HDR headroom");
-
 /*
  * Whether the firmware interface supports clearing a leftover layer-0 SDR
  * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
@@ -5672,8 +5695,8 @@ static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
 
 /*
  * Whether to offer userspace HDR on @pdev's internal panel, shown as EDR.  The
- * panel has to have EDR headroom (the ADT's EDRPotentialHeadroom, see
- * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
+ * panel has to have EDR headroom (see dcp_panel_init_edr()), and the
+ * firmware interface has to be one whose swaps
  * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
  * (dcp_panel_edr_supported()).  By default, HDR is offered only when the
  * firmware can clear a leftover layer-0 SDR colour curve
@@ -5682,8 +5705,10 @@ static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
 bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	bool able = dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
-		    dcp->panel.edr_ceiling;
+	/* On v27 both limits are known before registering the connector. */
+	bool able = dcp->fw_compat == DCP_FIRMWARE_V_27_0 ?
+		dcp_panel_edr_supported(dcp) :
+		dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) && dcp->panel.edr_ceiling;
 	bool offer = dcp_panel_hdr_offer(panel_hdr, able,
 					 dcp_panel_can_clear_curve(dcp));
 
@@ -10082,11 +10107,11 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 				dcp_panel_handed_over(panel_np);
 		of_node_put(panel_np);
-		/* Read target metadata for H17P and desktop firmware alike. */
-		dcp_panel_read_adt(dcp);
-		dcp_v27_load_prc_cal(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+		/* The EDR protocol check needs the internal connector type. */
+		dcp_panel_read_adt(dcp);
+		dcp_v27_load_prc_cal(dcp);
 		dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	}
 

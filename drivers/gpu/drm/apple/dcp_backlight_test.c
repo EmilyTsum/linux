@@ -1243,6 +1243,50 @@ static void dcp_panel_hdr_offer_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(1, false, true));
 }
 
+static void edr_sdr_range_test(struct kunit *test)
+{
+	u32 peak = 500 * DCP_BL_NIT;
+	u32 ceiling = dcp_edr_sdr_ceiling(500, 2 * DCP_BL_NIT, 525 * DCP_BL_NIT);
+
+	KUNIT_EXPECT_EQ(test, ceiling, 8000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(0, 1, peak), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(500, 0, peak), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(500, peak, peak), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(500, peak - 1, peak), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(500, 1, peak - 1), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(500, 100 * DCP_BL_NIT, peak), 5000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_sdr_ceiling(U32_MAX, 1, U32_MAX), 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(peak, 0, ceiling), 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(peak, 2 * DCP_BL_NIT, ceiling), 8000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(peak, 63 * DCP_BL_NIT, ceiling), 7936U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(peak, 100 * DCP_BL_NIT, ceiling), 5000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(peak, 140 * DCP_BL_NIT, ceiling), 3571U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(peak, peak, ceiling), 1000U);
+}
+
+static void edr_sdr_slider_test(struct kunit *test)
+{
+	u32 peak = 500 * DCP_BL_NIT, prev = peak, hm = DCP_EDR_UNITY;
+
+	/* Hold 500 nits as white falls, then drop gain immediately on a rise. */
+	for (unsigned int i = 0; i <= 998; i++) {
+		u32 white = (i < 500 ? 500 - i : i - 498) * DCP_BL_NIT;
+		u32 cap = dcp_edr_target(peak, white, 8000);
+		u64 level;
+
+		hm = dcp_edr_next_timed(hm, cap, cap, prev, white, DCP_EDR_TICK_US);
+		level = div_u64((u64)white * hm, DCP_EDR_UNITY);
+		KUNIT_ASSERT_LE(test, level, (u64)peak);
+		KUNIT_ASSERT_LE(test, hm, cap);
+		KUNIT_ASSERT_GE(test, hm, DCP_EDR_UNITY);
+		prev = white;
+	}
+	KUNIT_EXPECT_EQ(test, hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(2500, 5000, 5000, 200, 100, 1), 5000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(5000, 1000, 1000, 100, 500, 1), 1000U);
+}
+
 static void edr_target_test(struct kunit *test)
 {
 	u32 ceiling = dcp_edr_ceiling(EDR_TEST_CEILING);
@@ -1481,6 +1525,8 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(edr_ceiling_test),
 	KUNIT_CASE(dcp_panel_hdr_offer_test),
 	KUNIT_CASE(edr_target_test),
+	KUNIT_CASE(edr_sdr_range_test),
+	KUNIT_CASE(edr_sdr_slider_test),
 	KUNIT_CASE(edr_low_end_steady_test),
 	KUNIT_CASE(edr_fade_monotonic_test),
 	KUNIT_CASE(edr_start_ramp_test),

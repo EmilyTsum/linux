@@ -97,6 +97,7 @@ struct apple_dcp {
 static unsigned delay,scheduled,released,discarded,warned;static bool idle=true;
 static void *system_dfl_wq;
 static bool dcp_is_ext26(struct apple_dcp *d) {(void)d;return false;}
+static void iomfb_v27_edr_complete(struct apple_dcp *d,bool shown) {(void)d;(void)shown;}
 static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)id;return 0;}
 static void iomfb_retire_slot_h17p(struct apple_dcp *d,struct iomfb_scanout_h17p *s,unsigned int slot) {(void)d;(void)s;(void)slot;}
 static void iomfb_settle_dropped_h17p(struct apple_dcp *d,u32 slots,u8 peer) {(void)d;(void)slots;(void)peer;}

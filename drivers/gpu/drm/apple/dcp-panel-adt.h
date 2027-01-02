@@ -8,10 +8,14 @@
 struct dcp_panel_adt {
 	struct dcp_display_metadata identity;
 	u32 width_mm, height_mm;
+	/* Distinguish an absent property from an explicit or malformed limit. */
+	bool has_edr_headroom;
 	/* /backlight EDRPotentialHeadroom, 16.16; 0 if absent */
 	u32 edr_potential_headroom;
 	/* /backlight LmaxProduct, the panel's peak luminance, 16.16 nits; 0 if absent */
 	u32 lmax_product;
+	/* /backlight LminProduct, minimum backlight level in 16.16 nits */
+	u32 lmin_product;
 	/* /product target, only when its calibration matrix is also valid */
 	enum dcp_panel_gamut gamut;
 	bool found;

@@ -34,9 +34,8 @@
 
 /*
  * The panel's potential headroom, the ADT backlight node's
- * EDRPotentialHeadroom (16.16), as a ceiling x1000.  macOS never gives the
- * panel more.  0: the panel has no EDR headroom (a value missing or not
- * above 1.0), so it gets no peak and the EDR path never runs for it.
+ * EDRPotentialHeadroom (16.16), as a ceiling x1000. Zero means no native
+ * headroom. An opt-in panel can still use the unused part of its SDR range.
  */
 static inline u32 dcp_edr_ceiling(u32 fixed)
 {
@@ -61,13 +60,28 @@ static inline bool dcp_panel_hdr_offer(int mode, bool able, bool can_clear)
  */
 static inline u32 dcp_edr_target(u32 peak, u32 sdr, u32 ceiling)
 {
-	u32 target = DCP_EDR_UNITY;
+	u64 target = DCP_EDR_UNITY;
 
 	if (sdr && peak > sdr)
 		target = div_u64((u64)peak * DCP_EDR_UNITY, sdr);
 	if (ceiling)
-		target = clamp(target, DCP_EDR_UNITY, ceiling);
+		target = clamp_t(u64, target, DCP_EDR_UNITY, ceiling);
 	return target;
+}
+
+/*
+ * Experimental ceiling for a conventional backlight. LmaxProduct is a
+ * cross-check on the SDR range, never permission to exceed its maximum.
+ * Require a usable range and a peak representable in CTA static metadata.
+ */
+static inline u32 dcp_edr_sdr_ceiling(u32 maximum, u32 lmin, u32 lmax)
+{
+	u32 peak = maximum << 16, ceiling;
+
+	if (maximum <= 50 || maximum > 10000 || !lmin || lmin >= peak || lmax < peak)
+		return 0;
+	ceiling = dcp_edr_target(peak, lmin, 8 * DCP_EDR_UNITY);
+	return ceiling > DCP_EDR_UNITY ? ceiling : 0;
 }
 
 /*

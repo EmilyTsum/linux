@@ -14,6 +14,7 @@
 #include <drm/drm_connector.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
@@ -42,6 +43,8 @@
 #include "dcp-link.h"
 #include "dcp.h"
 #include "dcp-internal.h"
+#include "dcp-panel-adt.h"
+#include "dcp-panel-test.h"
 #include "iomfb.h"
 #include "iomfb-dfb.h"
 #include "iomfb_h17p.h"
@@ -2676,6 +2679,292 @@ static void v27_surface_fixture(struct apple_dcp *dcp, struct dcp_swap_submit_re
 	src->surf[0].base.format = DCP_FORMAT_L10R;
 	src->surf[0].base.xfer_func = DCP_XFER_FUNC_PQ;
 	src->surf[0].base.colorspace = DCP_COLORSPACE_BT2020;
+}
+
+static const struct dcp_panel_adt v27_sdr_adt = {
+	.lmin_product = 2 * DCP_BL_NIT,
+	.lmax_product = 525 * DCP_BL_NIT,
+};
+
+static struct apple_dcp *v27_sdr_panel(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+
+	dcp->dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->brightness.maximum = 500;
+	v27_surface_fixture(dcp, &dcp->swap.h17p);
+	dcp->edr_sent = false;
+	dcp_panel_init_edr(dcp, &v27_sdr_adt, 1);
+	KUNIT_ASSERT_TRUE(test, dcp->panel.edr_from_sdr);
+	return dcp;
+}
+
+static void v27_sdr_edr_adt_test(struct kunit *test)
+{
+	/* A root with just one child. /panel is optional on these machines. */
+	struct {
+		__le32 root_props, root_children, props, children;
+		char name[32];
+		__le32 len;
+		char value[12];
+		struct {
+			char key[32];
+			__le32 len, value;
+		} prop[3];
+	} tree = {
+		.root_children = cpu_to_le32(1),
+		.props = cpu_to_le32(3),
+		.name = "name", .len = cpu_to_le32(10), .value = "backlight",
+		.prop = {
+			{ "LminProduct", cpu_to_le32(4), cpu_to_le32(2 << 16) },
+			{ "LmaxProduct", cpu_to_le32(4), cpu_to_le32(525 << 16) },
+			{ "EDRPotentialHeadroom", cpu_to_le32(2), 0 },
+		},
+	};
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct dcp_panel_adt adt = {};
+
+	KUNIT_ASSERT_EQ(test, dcp_panel_adt_parse(&tree, offsetof(typeof(tree), prop[2]), &adt), 0);
+	KUNIT_EXPECT_EQ(test, adt.lmin_product, v27_sdr_adt.lmin_product);
+	KUNIT_EXPECT_EQ(test, adt.lmax_product, v27_sdr_adt.lmax_product);
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_TRUE(test, dcp_panel_edr_supported(dcp));
+
+	/* A malformed explicit limit must not be treated as absent. */
+	tree.props = cpu_to_le32(4);
+	KUNIT_ASSERT_EQ(test, dcp_panel_adt_parse(&tree, sizeof(tree), &adt), 0);
+	KUNIT_EXPECT_TRUE(test, adt.has_edr_headroom);
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+}
+
+static void v27_sdr_edr_capability_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct dcp_panel_adt adt = v27_sdr_adt;
+
+	KUNIT_EXPECT_TRUE(test, dcp_panel_edr_supported(dcp));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_linear_fp16(dcp, dcp_panel_edr_supported(dcp)));
+	KUNIT_EXPECT_EQ(test, dcp->panel.peak_nits, 500U);
+	KUNIT_EXPECT_EQ(test, dcp->panel.edr_ceiling, 8000U);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_settle_supported(dcp));
+	for (int mode = -1; mode <= 0; mode++) {
+		dcp_panel_init_edr(dcp, &adt, mode);
+		KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+		KUNIT_EXPECT_EQ(test, dcp->panel.peak_nits, 0U);
+		KUNIT_EXPECT_EQ(test, dcp->panel.edr_ceiling, 0U);
+	}
+
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_a407 = true;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+	dcp->v27_a407 = false;
+	dcp->external = true;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+	dcp->external = false;
+	dcp->panel.has_mini_led = true;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+	dcp->panel.has_mini_led = false;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	adt.has_edr_headroom = true;
+	adt.edr_potential_headroom = 1 << 16;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+
+	/* Native headroom always wins, including with the override. */
+	dcp->panel.has_mini_led = true;
+	adt.edr_potential_headroom = 16 << 16;
+	adt.lmax_product = 1600 * DCP_BL_NIT;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_TRUE(test, dcp_panel_edr_supported(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->panel.edr_from_sdr);
+	KUNIT_EXPECT_EQ(test, dcp->panel.peak_nits, 1600U);
+	KUNIT_EXPECT_EQ(test, dcp->panel.edr_min_q16, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->panel.edr_ceiling, 16000U);
+}
+
+static void v27_sdr_edr_metadata_test(struct kunit *test)
+{
+	static const u8 hdr[] = { 0xe3, 5, 0x80, 0, 0xe6, 6, 5, 1, 106, 106, 161 };
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	const struct drm_edid *edid;
+	const struct edid *raw;
+	u64 gen;
+
+	spin_lock_init(&dcp->metadata.lock);
+	dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+	strscpy(dcp->panel_identity->adt.manufacturer, "APP");
+	for (int mode = -1; mode <= 1; mode++) {
+		dcp_panel_init_edr(dcp, &v27_sdr_adt, mode);
+		edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &gen);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, edid);
+		KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+		raw = drm_edid_raw(edid);
+		KUNIT_EXPECT_EQ(test, raw->extensions, mode == 1);
+		if (raw->extensions)
+			KUNIT_EXPECT_MEMEQ(test, (const u8 *)raw + EDID_LENGTH + 4,
+					   hdr, sizeof(hdr));
+		drm_edid_free(edid);
+	}
+}
+
+static void v27_sdr_edr_step(struct apple_dcp *dcp, u32 white, bool carries)
+{
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+
+	iomfb_serialize_present_v27(wire, &dcp->swap.h17p);
+	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
+	dcp_edr_prepare_v27(dcp, &wire->swap, carries, white * DCP_BL_NIT);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	apple_panel_publish_headroom(dcp, iomfb_v27_scale_pq(dcp, wire));
+}
+
+static void v27_sdr_edr_gain_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	const struct dcp_surface *p = &wire->surf[0].base;
+	const struct dcp_swap_v27 *s = &wire->swap;
+	u64 peak = dcp_binary64_ratio(500, 1);
+
+	/* One frame followed by brightness replays. */
+	for (int i = 0; i < 32; i++) {
+		v27_sdr_edr_step(dcp, 100, !i);
+		KUNIT_EXPECT_LE(test, s->brightness_nits, peak);
+		KUNIT_EXPECT_LE(test, s->bl_limit, peak);
+		KUNIT_EXPECT_EQ(test, s->edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, p->unk_num, dcp->edr_hm);
+		KUNIT_EXPECT_EQ(test, p->unk_denom, DCP_EDR_UNITY);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, dcp->edr_hm);
+		iomfb_v27_edr_complete(dcp, true);
+		if (!dcp->edr_ramping)
+			break;
+	}
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 5000U);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, peak);
+	KUNIT_EXPECT_EQ(test, s->bl_limit, peak);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_edr);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.surf[0].base.unk_num, 0U);
+
+	dcp->swap.h17p.surf[0].base.format = DCP_FORMAT_AhGR;
+	v27_sdr_edr_step(dcp, 140, true);
+	KUNIT_EXPECT_EQ(test, p->unk_num, 3571U);
+	KUNIT_EXPECT_EQ(test, s->bl_limit, peak);
+	iomfb_v27_edr_complete(dcp, true);
+	v27_sdr_edr_step(dcp, 63, true);
+	KUNIT_EXPECT_EQ(test, p->unk_num, 7936U);
+	KUNIT_EXPECT_LE(test, s->brightness_nits, peak);
+	iomfb_v27_edr_complete(dcp, true);
+	v27_sdr_edr_step(dcp, 2, true);
+	KUNIT_EXPECT_EQ(test, p->unk_num, 8000U);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, dcp_binary64_ratio(16, 1));
+	KUNIT_EXPECT_FALSE(test, s->bl_flags[1]);
+	iomfb_v27_edr_complete(dcp, true);
+	v27_sdr_edr_step(dcp, 500, true);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_EQ(test, p->unk_num, 0U);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, peak);
+	KUNIT_EXPECT_EQ(test, s->bl_limit, peak);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_ramping);
+}
+
+static void v27_sdr_edr_restart_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	const struct dcp_swap_v27 *s = &dcp->present_v27.swap;
+
+	dcp->edr_hm = 5000;
+	dcp->edr_sent = true;
+	dcp->edr_sdr = 100 * DCP_BL_NIT;
+	dcp->edr_wind_down = true;
+	v27_sdr_edr_step(dcp, 100, false);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, dcp_binary64_ratio(100, 1));
+	iomfb_v27_edr_complete(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 5000U);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_wind_down);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_ramping);
+	v27_sdr_edr_step(dcp, 100, false);
+	iomfb_v27_edr_complete(dcp, true);
+	dcp->edr_wind_down = false;
+	iomfb_edr_poweroff_v27(dcp);
+	v27_sdr_edr_step(dcp, 0, true);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_EQ(test, s->brightness_nits, 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+	iomfb_v27_edr_complete(dcp, true);
+	v27_sdr_edr_step(dcp, 100, true);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_ramping);
+	iomfb_v27_edr_complete(dcp, true);
+	WRITE_ONCE(dcp->edr_bl_off, false);
+	v27_sdr_edr_step(dcp, 100, false);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_ramping);
+	iomfb_v27_edr_complete(dcp, true);
+	v27_sdr_edr_step(dcp, 100, false);
+	KUNIT_EXPECT_GT(test, dcp->edr_hm, DCP_EDR_UNITY);
+	iomfb_v27_edr_complete(dcp, true);
+	v27_sdr_edr_step(dcp, 0, true);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_ramping);
+}
+
+static void v27_sdr_edr_reject_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct iomfb_scanout_h17p *shown;
+	struct dcp_surface *primary = &dcp->swap.h17p.surf[0].base;
+
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	shown->request.surf[0].base = *primary;
+	dcp->iomfb.scanout = shown;
+	mutex_init(&dcp->iomfb.lock);
+	guard(mutex)(&dcp->iomfb.lock);
+
+	/* An SDR request doesn't change the retained PQ primary on refusal. */
+	dcp->output_edr = false;
+	dcp->edr_hm = 1040;
+	dcp->edr_sent = true;
+	dcp->edr_sdr = 100 * DCP_BL_NIT;
+	primary->xfer_func = DCP_XFER_FUNC_SRGB;
+	primary->colorspace = DCP_COLORSPACE_P3_D65;
+	for (int i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		v27_sdr_edr_step(dcp, 100, false);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
+		iomfb_present_failed_h17p(dcp);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, 1040U);
+		KUNIT_EXPECT_EQ(test, dcp->edr_ramping, i < DCP_BL_RETRY_MAX);
+		KUNIT_EXPECT_TRUE(test, iomfb_v27_retains_pq(dcp, BIT(1)));
+		KUNIT_EXPECT_TRUE(test, dcp_v27_idle_edr_active(dcp));
+	}
+
+	dcp->edr_hm = 2000;
+	shown->request.surf[0].base = *primary;
+	for (int i = 0; i < 20 && dcp->edr_hm; i++) {
+		v27_sdr_edr_step(dcp, 100, false);
+		iomfb_v27_edr_complete(dcp, true);
+		KUNIT_EXPECT_EQ(test, dcp->present_v27.surf[0].base.unk_num, dcp->edr_hm);
+		KUNIT_EXPECT_EQ(test, iomfb_v27_retains_pq(dcp, BIT(1)), !!dcp->edr_hm);
+	}
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_edr_active(dcp));
+	KUNIT_EXPECT_EQ(test, dcp->edr_previous.retries, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_sent);
 }
 
 static void v27_panel_edr_reference_test(struct kunit *test)
@@ -6420,6 +6709,12 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_vrr_reselect_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
+	KUNIT_CASE(v27_sdr_edr_adt_test),
+	KUNIT_CASE(v27_sdr_edr_capability_test),
+	KUNIT_CASE(v27_sdr_edr_metadata_test),
+	KUNIT_CASE(v27_sdr_edr_gain_test),
+	KUNIT_CASE(v27_sdr_edr_restart_test),
+	KUNIT_CASE(v27_sdr_edr_reject_test),
 	KUNIT_CASE(v27_panel_edr_reference_test),
 	KUNIT_CASE(v27_surface_sweep_test),
 	KUNIT_CASE(v27_surface_formats_test),

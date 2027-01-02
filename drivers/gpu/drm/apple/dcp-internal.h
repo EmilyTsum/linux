@@ -385,9 +385,13 @@ struct dcp_panel {
 	u32 adj_height_mm;
 	/// panel has a mini-LED backlight
 	bool has_mini_led;
+	/// EDR uses only the unused SDR backlight range
+	bool edr_from_sdr;
+	/// minimum luminance for the synthetic HDR metadata in 16.16 nits
+	u32 edr_min_q16;
 	/// peak panel luminance in nits, for EDR (0 if unknown or no EDR headroom)
 	u32 peak_nits;
-	/// EDR headroom ceiling x1000 from the ADT (0: the panel has no EDR headroom)
+	/// EDR headroom ceiling x1000 (0: the panel has no EDR headroom)
 	u32 edr_ceiling;
 	/// calibrated colour target from the raw ADT; NULL if not given
 	const struct dcp_color_space *color_target;
@@ -1547,6 +1551,12 @@ struct apple_dcp {
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
+	/* The queued v27 swap can be refused after its gain was prepared. */
+	struct {
+		u32 hm, sdr;
+		u8 retries;
+		bool sent, restart, pending;
+	} edr_previous;
 	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
 	bool edr_wind_down;
 	/* SDR white in 16.16 nits of the present being built (H17P backlight) */
@@ -2594,6 +2604,8 @@ struct dcp_s2r_test_ops {
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct dcp_panel_adt;
+void dcp_panel_init_edr(struct apple_dcp *dcp, const struct dcp_panel_adt *adt, int mode);
 struct dcp_swap_v27;
 void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 			 bool carries, u32 sdr);
@@ -2702,6 +2714,12 @@ static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 	       dcp->fw_compat == DCP_FIRMWARE_M4 ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+}
+
+static inline bool dcp_panel_edr_supported(struct apple_dcp *dcp)
+{
+	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+	       dcp->panel.edr_ceiling && READ_ONCE(dcp->panel.peak_nits);
 }
 
 /*

@@ -504,6 +504,22 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
 	clock->gen = READ_ONCE(dcp->flip_gen);
 }
 
+/* Power transitions and a zero-nit blank must leave no reciprocal gain. */
+static void dcp_edr_unity_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
+			      bool edr, u32 sdr)
+{
+	WRITE_ONCE(dcp->v27_blm_edr, dcp->panel.has_mini_led);
+	swap->brightness_update = 1;
+	swap->brightness_nits = dcp_nits_binary64(sdr);
+	swap->bl_flags[2] = 1;
+	swap->edr_scale = dcp_binary64_ratio(1, 1);
+	swap->bl_flags[4] = 1;
+	swap->edr_headroom = swap->edr_scale;
+	dcp->edr_sdr = sdr;
+	dcp->edr_hm = edr ? DCP_EDR_UNITY : 0;
+	dcp->edr_sent = false;
+}
+
 /*
  * EDR on a firmware 27 panel, as macOS 27 drives it (a DCP trace on the M5
  * Pro): its swaps carry the desktop 26.x brightness block, at the same
@@ -523,30 +539,35 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, next;
 	u32 prev_sdr = dcp->edr_sdr;
 	bool restart = dcp->edr_restart;
+	bool edr = dcp->output_edr;
 	bool wind_down = READ_ONCE(dcp->edr_wind_down);
 	ktime_t now = ktime_get();
 	s64 us;
-	u64 bri;
+	u64 bri, limit;
 
 	WRITE_ONCE(dcp->edr_ramping, false);
+	if (dcp->panel.edr_from_sdr && (edr || dcp->edr_hm || wind_down)) {
+		/* A replay after a rejected PQ commit can still carry SDR. */
+		edr = edr && iomfb_v27_primary_pq(&dcp->present_v27);
+		dcp->edr_previous.hm = dcp->edr_hm;
+		dcp->edr_previous.sdr = prev_sdr;
+		dcp->edr_previous.sent = dcp->edr_sent;
+		dcp->edr_previous.restart = restart;
+		dcp->edr_previous.pending = true;
+		sdr = min(sdr, dcp->panel.peak_nits * DCP_BL_NIT);
+		if (!sdr && carries)
+			dcp_edr_unity_v27(dcp, swap, edr, 0);
+	}
 	if (!sdr)
 		return;
 	dcp->edr_restart = false;
 	if (wind_down) {
-		WRITE_ONCE(dcp->edr_wind_down, false);
-		WRITE_ONCE(dcp->v27_blm_edr, true);
-		swap->brightness_update = 1;
-		swap->brightness_nits = dcp_nits_binary64(sdr);
-		swap->bl_flags[2] = 1;
-		swap->edr_scale = dcp_binary64_ratio(1, 1);
-		swap->bl_flags[4] = 1;
-		swap->edr_headroom = dcp_binary64_ratio(1, 1);
-		dcp->edr_sdr = sdr;
-		dcp->edr_hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
-		dcp->edr_sent = false;
+		if (!dcp->panel.edr_from_sdr)
+			WRITE_ONCE(dcp->edr_wind_down, false);
+		dcp_edr_unity_v27(dcp, swap, edr, sdr);
 		return;
 	}
-	if (!dcp->output_edr && !dcp->edr_hm)
+	if (!edr && !dcp->edr_hm)
 		return;
 	/*
 	 * After a power off the firmware turns the backlight on with what the
@@ -558,21 +579,12 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	 * arrived while the panel was still blanked (0 nits, e.g. s2idle wake),
 	 * then ramp from 1.0.
 	 */
-	if (restart && (READ_ONCE(dcp->edr_bl_off) || dcp->output_edr)) {
-		WRITE_ONCE(dcp->v27_blm_edr, true);
-		swap->brightness_update = 1;
-		swap->brightness_nits = dcp_nits_binary64(sdr);
-		swap->bl_flags[2] = 1;
-		swap->edr_scale = dcp_binary64_ratio(1, 1);
-		swap->bl_flags[4] = 1;
-		swap->edr_headroom = dcp_binary64_ratio(1, 1);
-		dcp->edr_sdr = sdr;
-		dcp->edr_hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
-		dcp->edr_sent = false;
+	if (restart && (READ_ONCE(dcp->edr_bl_off) || edr)) {
+		dcp_edr_unity_v27(dcp, swap, edr, sdr);
 		dcp->edr_step = now;
 		if (READ_ONCE(dcp->edr_bl_off)) {
 			dcp->edr_restart = true;
-		} else if (dcp->output_edr &&
+		} else if (edr &&
 			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
 					  dcp->panel.edr_ceiling) > DCP_EDR_UNITY) {
 			WRITE_ONCE(dcp->edr_ramping, true);
@@ -583,10 +595,11 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	}
 	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
 			     dcp->panel.edr_ceiling);
-	if (dcp->output_edr)
+	if (edr)
 		target = cap;
 	dcp->edr_sdr = sdr;
-	if (cur == target && !carries && !restart && dcp->edr_sent == dcp->output_edr)
+	if (cur == target && !carries && !restart && dcp->edr_sent == edr &&
+	    (!dcp->panel.edr_from_sdr || prev_sdr == sdr))
 		return;
 
 	/* A ramp that starts, or follows a pause, moves one holdoff's worth. */
@@ -595,13 +608,13 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	dcp->edr_step = now;
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
 	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
-	WRITE_ONCE(dcp->v27_blm_edr, true);
+	WRITE_ONCE(dcp->v27_blm_edr, dcp->panel.has_mini_led);
 	swap->brightness_update = 1;
 	swap->brightness_nits = dcp_binary64_ratio(bri, DCP_BL_NIT);
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* macOS sends the headroom on the way down too. */
-	if (dcp->output_edr || next != DCP_EDR_UNITY) {
+	if (edr || next != DCP_EDR_UNITY) {
 		swap->bl_flags[4] = 1;
 		swap->edr_headroom = dcp_binary64_ratio(next, DCP_EDR_UNITY);
 		dcp->edr_sent = true;
@@ -610,12 +623,16 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
 		dcp->edr_sent = false;
 	}
-	if (bri * 13 > 4000 * DCP_BL_NIT) {
+	/* The 1.3x limit in the XDR trace can exceed an SDR backlight's range. */
+	limit = bri * 13;
+	if (dcp->panel.edr_from_sdr)
+		limit = min(limit, (u64)dcp->panel.peak_nits * 10 * DCP_BL_NIT);
+	if (limit > 4000 * DCP_BL_NIT) {
 		swap->bl_flags[1] = 1;
-		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10 * DCP_BL_NIT);
+		swap->bl_limit = dcp_binary64_ratio(limit, 10 * DCP_BL_NIT);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
-	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
+	dcp->edr_hm = (!edr && next == DCP_EDR_UNITY) ? 0 : next;
 	if (next != target) {
 		WRITE_ONCE(dcp->edr_ramping, true);
 		mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
@@ -685,7 +702,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			bool scaled;
 
 			/* A partial update keeps the standing frame's headroom. */
-			if (dcp->edr_present_sdr)
+			if (dcp->edr_present_sdr || (brightness_update && dcp->panel.edr_from_sdr))
 				dcp_edr_prepare_v27(dcp, &wire->swap, brightness_update,
 						    dcp->edr_present_sdr);
 			scaled = iomfb_v27_scale_pq(dcp, wire);

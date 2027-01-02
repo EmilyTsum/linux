@@ -116,14 +116,12 @@ bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
 
 static bool v27_surface_edr(const struct apple_dcp *dcp)
 {
-	return dcp->main_display && iomfb_v27_linear_fp16(dcp, dcp->output_edr);
+	return dcp->main_display &&
+	       iomfb_v27_linear_fp16(dcp, dcp->output_edr || dcp->panel.edr_from_sdr);
 }
 
-static bool v27_pq_rgb(const struct dcp_surface *p)
+static bool v27_gain_rgb(const struct dcp_surface *p)
 {
-	if (p->xfer_func != DCP_XFER_FUNC_PQ || p->colorspace != DCP_COLORSPACE_BT2020)
-		return false;
-
 	switch (p->format) {
 	case DCP_FORMAT_L10R:
 	case DCP_FORMAT_AhGR:
@@ -133,6 +131,29 @@ static bool v27_pq_rgb(const struct dcp_surface *p)
 	default:
 		return false;
 	}
+}
+
+static bool v27_pq_rgb(const struct dcp_surface *p)
+{
+	return p->xfer_func == DCP_XFER_FUNC_PQ && p->colorspace == DCP_COLORSPACE_BT2020 &&
+	       v27_gain_rgb(p);
+}
+
+bool iomfb_v27_primary_pq(const struct dcp_swap_submit_req_v27 *req)
+{
+	const struct dcp_surface *p = &req->surf[0].base;
+
+	return !req->swap_null && !req->surf_null[0] && (req->swap.swap_enabled & BIT(0)) &&
+	       !p->unk_num && !p->unk_denom && v27_pq_rgb(p);
+}
+
+/* A global backlight still boosts the first SDR frames on the way down. */
+static bool v27_needs_divisor(const struct apple_dcp *dcp, const struct dcp_surface *p,
+			      unsigned int slot)
+{
+	if (dcp->panel.edr_from_sdr && !slot && dcp->edr_hm > DCP_EDR_UNITY)
+		return v27_gain_rgb(p);
+	return v27_pq_rgb(p);
 }
 
 /*
@@ -155,7 +176,7 @@ bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
 		return false;
 	for (i = 0; i < SWAP_SURFACES; i++)
 		if (!(updated & BIT(i)) && shown->fb[i] &&
-		    v27_pq_rgb(&shown->request.surf[i].base))
+		    v27_needs_divisor(dcp, &shown->request.surf[i].base, i))
 			return true;
 	return false;
 }
@@ -189,7 +210,7 @@ bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *r
 			continue;
 		if (!(s->swap_enabled & BIT(i)))
 			return false;
-		if (!v27_pq_rgb(p))
+		if (!v27_needs_divisor(dcp, p, i))
 			continue;
 		if (p->unk_num || p->unk_denom)
 			return false;
@@ -212,6 +233,43 @@ bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *r
 		req->surf[i].base.unk_denom = DCP_EDR_UNITY;
 	}
 	return true;
+}
+
+/*
+ * Only one present is outstanding. Restore the gain of the retained frame
+ * on rejection, including a lost last step (which has no next tick). A
+ * reserved slider change already has its own bounded backlight retry.
+ */
+void iomfb_v27_edr_complete(struct apple_dcp *dcp, bool shown)
+{
+	struct iomfb_transaction *tx = dcp->iomfb.active;
+	unsigned int delay;
+
+	if (!dcp->edr_previous.pending)
+		return;
+	dcp->edr_previous.pending = false;
+	if (shown) {
+		dcp->edr_previous.retries = 0;
+		/* A tick that raced a slow brightness replay could not queue. */
+		if (tx && tx->brightness_only && READ_ONCE(dcp->edr_ramping))
+			queue_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
+					   usecs_to_jiffies(DCP_EDR_TICK_US));
+		return;
+	}
+
+	dcp->edr_hm = dcp->edr_previous.hm;
+	dcp->edr_sdr = dcp->edr_previous.sdr;
+	dcp->edr_sent = dcp->edr_previous.sent;
+	dcp->edr_restart |= dcp->edr_previous.restart;
+	apple_panel_publish_headroom(dcp, true);
+	WRITE_ONCE(dcp->edr_ramping, false);
+	if ((tx && tx->backlight_failed) || READ_ONCE(dcp->edr_bl_off) ||
+	    READ_ONCE(dcp->edr_wind_down) || READ_ONCE(dcp->s2r_scanout_hold) ||
+	    dcp->edr_previous.retries >= DCP_BL_RETRY_MAX)
+		return;
+	delay = DCP_BL_RETRY_BASE_MS << dcp->edr_previous.retries++;
+	WRITE_ONCE(dcp->edr_ramping, true);
+	mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick, msecs_to_jiffies(delay));
 }
 
 struct dcp_h17p_hotplug_request {
