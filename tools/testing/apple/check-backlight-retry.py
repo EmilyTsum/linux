@@ -36,11 +36,14 @@ def function(file, name):
 
 policy = re.sub(r'^#include <linux/[^>]+>\n', '',
                 (src / 'dcp_backlight.h').read_text(), flags=re.M)
+policy += re.search(r'^#define DCP_EDR_TICK_US\s+\d+U$',
+                    (src / 'dcp-edr.h').read_text(), re.M)[0] + '\n'
 functions = '\n'.join(function(f, n) for f, n in (
     ('dcp_backlight.c', 'dcp_backlight_complete'),
     ('dcp_backlight.c', 'dcp_backlight_pending'),
     ('dcp_backlight.c', 'dcp_backlight_retry_delay_locked'),
     ('dcp_backlight.c', 'dcp_backlight_retry_delay'),
+    ('iomfb_v27.c', 'iomfb_v27_edr_complete'),
     ('iomfb.c', 'iomfb_present_failed_h17p'),
     ('iomfb.c', 'iomfb_present_complete_h17p'),
     ('iomfb.c', 'iomfb_queue_advance'), ('iomfb.c', 'iomfb_backlight_retry')))
@@ -68,6 +71,7 @@ static inline u64 mul_u32_u32(u32 a,u32 b) {return (u64)a*b;}
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(x) (x)
+#define usecs_to_jiffies(x) (((x)+999)/1000)
 #define IOMFB_OPAQUE_X_WAITING 0
 #define IOMFB_OPAQUE_X_NEEDED 1
 #define DCP_FIRMWARE_V_27_0 27
@@ -87,8 +91,11 @@ struct apple_dcp {
  bool crashed,ext26_control_pending;int fw_compat;void *dev;struct work_struct bl_update_wq,vblank_wq;
  struct {int lock;struct dcp_backlight_state state;} backlight;
  struct {bool pending;} present_state_h17p;
+ u32 edr_hm,edr_sdr;
+ bool edr_sent,edr_restart,edr_bl_off,edr_wind_down,edr_ramping,s2r_scanout_hold;
+ struct {u32 hm,sdr;u8 retries;bool sent,restart,pending;} edr_previous;
  struct {int lock;bool stopped,backlight_queued;struct iomfb_transaction *active;
-  struct delayed_work timeout,backlight_retry;struct work_struct work;
+  struct delayed_work timeout,backlight_retry,edr_tick;struct work_struct work;
   struct list_head pending,dropped;int opaque_x_state,callback_count;
   struct iomfb_scanout_h17p *scanout;
   u32 sent_swap_id;u8 sent_peer;
@@ -97,7 +104,10 @@ struct apple_dcp {
 static unsigned delay,scheduled,released,discarded,warned;static bool idle=true;
 static void *system_dfl_wq;
 static bool dcp_is_ext26(struct apple_dcp *d) {(void)d;return false;}
-static void iomfb_v27_edr_complete(struct apple_dcp *d,bool shown) {(void)d;(void)shown;}
+static unsigned edr_delay,published;
+static void apple_panel_publish_headroom(struct apple_dcp *d,bool scaled) {
+ assert(scaled);published=d->edr_hm;
+}
 static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)id;return 0;}
 static void iomfb_retire_slot_h17p(struct apple_dcp *d,struct iomfb_scanout_h17p *s,unsigned int slot) {(void)d;(void)s;(void)slot;}
 static void iomfb_settle_dropped_h17p(struct apple_dcp *d,u32 slots,u8 peer) {(void)d;(void)slots;(void)peer;}
@@ -111,7 +121,12 @@ static void schedule_work(struct work_struct *w) {assert(w->id==1);scheduled++;}
 static void *apple_iomfb_wq(void) {return system_dfl_wq;}
 static bool queue_work(void *q,struct work_struct *w) {(void)q;schedule_work(w);return true;}
 static void mod_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
- (void)q;assert(w->work.id==2);delay=ms;
+ (void)q;
+ if(w->work.id==3) {edr_delay=ms;return;}
+ assert(w->work.id==2);delay=ms;
+}
+static bool queue_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
+ (void)q;assert(w->work.id==3);edr_delay=ms;return true;
 }
 #define dev_warn_ratelimited(d,...) do { (void)(d);warned++; } while(0)
 static void iomfb_scanout_complete_h17p(struct apple_dcp *d, bool shown) { (void)shown;(void)d;}
@@ -128,6 +143,7 @@ static void init(struct apple_dcp *d) {
  d->iomfb.pending.empty=1;assert(!dcp_bl_init(&d->backlight.state,509,true,inherited,false,0));
  assert(dcp_bl_seed(&d->backlight.state,36));assert(!dcp_bl_dpms(&d->backlight.state,true));
  assert(!dcp_bl_request(&d->backlight.state,140,false,false));
+ d->iomfb.edr_tick.work.id=3;edr_delay=published=0;
  delay=scheduled=released=discarded=warned=0;idle=true;
 }
 static void reserve(struct apple_dcp *d,struct iomfb_transaction *t) {
@@ -144,16 +160,36 @@ int main(void) {
  struct iomfb_scanout_h17p scanout = {0};
  init(&d);
  d.iomfb.scanout = &scanout;
- reserve(&d,&t);reject(&d);
+ /* A refused slider change restores the retained gain without a second retry. */
+ reserve(&d,&t);
+ d.edr_previous.hm=4000;d.edr_previous.sdr=36*DCP_BL_NIT;
+ d.edr_previous.sent=d.edr_previous.pending=true;
+ d.edr_hm=2000;d.edr_sdr=140*DCP_BL_NIT;d.edr_ramping=true;
+ reject(&d);
+ assert(t.backlight_failed&&!t.backlight_reserved&&!d.edr_previous.pending);
+ assert(d.edr_hm==4000&&d.edr_sdr==36*DCP_BL_NIT&&d.edr_sent&&published==4000);
+ assert(!d.edr_ramping&&!d.edr_previous.retries&&!edr_delay);
  assert(delay==100&&!d.iomfb.active&&!d.iomfb.backlight_queued&&released==1);
  assert(d.backlight.state.actual_q16==36*DCP_BL_NIT&&d.backlight.state.dirty&&!t.completed);
  assert(d.iomfb.scanout == &scanout);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
- reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, 0, true));iomfb_queue_advance(&d);
+ reserve(&d,&t);
+ d.edr_hm=2000;d.edr_sdr=140*DCP_BL_NIT;d.edr_ramping=true;
+ d.edr_previous.pending=true;d.edr_previous.retries=1;
+ assert(!iomfb_present_complete_h17p(&d, 0, true));iomfb_queue_advance(&d);
+ assert(!d.edr_previous.pending&&!d.edr_previous.retries&&d.edr_hm==2000);
+ assert(edr_delay==usecs_to_jiffies(DCP_EDR_TICK_US));
  assert(d.backlight.state.actual_q16==140*DCP_BL_NIT&&!d.backlight.state.dirty&&!d.backlight.state.retries);
  /* A replay re-presents the retained scanout as it is, indicator slot included. */
  assert(d.iomfb.scanout == &scanout);
+ /* A refused gain-only step has no slider retry to rely on. */
+ init(&d);
+ t=(struct iomfb_transaction){.release=release};d.iomfb.active=&t;
+ d.edr_previous.pending=true;d.edr_previous.hm=2000;
+ reject(&d);
+ assert(!t.backlight_failed&&!delay&&edr_delay==DCP_BL_RETRY_BASE_MS);
+ assert(d.edr_ramping&&d.edr_previous.retries==1&&published==2000);
  init(&d);
  for(unsigned i=0;i<4;i++) {
   reserve(&d,&t);delay=0;reject(&d);assert(delay==(i<3?(100U<<i):0));
@@ -181,6 +217,7 @@ int main(void) {
  init(&d);reserve(&d,&t);iomfb_present_failed_h17p(&d);idle=false;
  iomfb_queue_advance(&d);assert(!delay&&!released&&d.iomfb.active==&t);
  idle=true;iomfb_queue_advance(&d);assert(delay==100&&released==1);
+ puts("PASS: EDR gain restoration, single retry owner and ramp resumption");
  puts("PASS: rejected A408 retries then completes without a new request; 100/200/400ms budget; new-target rearm; stopped/crashed and undrained-channel guards");
  return 0;
 }

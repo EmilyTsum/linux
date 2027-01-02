@@ -591,7 +591,7 @@ def panel_identity(root, output=None):
     source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     helpers = '\n'.join(block(source, name) for name in (
         'void dcp_panel_metadata_replace(', 'static bool dcp_panel_edid_has_identity(', 'void dcp_panel_edid_receive(', 'bool dcp_panel_metadata_current(',
-        'const struct drm_edid *dcp_panel_edid_snapshot('))
+        'static bool dcp_panel_offers_hdr(', 'const struct drm_edid *dcp_panel_edid_snapshot('))
     # A desktop 26.6 panel is not paced (dcp_panel_paced_min() is firmware 27's).
     helpers = ('static u32 dcp_panel_paced_min(struct apple_dcp *d, const struct dcp_display_mode *m,'
                ' unsigned int n) { (void)d; (void)m; (void)n; return 0; }\n') + helpers
@@ -620,10 +620,11 @@ def panel_identity(root, output=None):
 struct apple_dcp {
     int fw_compat;bool has_panel;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
-    struct {u32 width_mm,height_mm,full_height_mm,adj_height_mm,peak_nits,edr_min_q16;const struct dcp_color_space *color_target;} panel;void *connector;
+    struct {u32 width_mm,height_mm,full_height_mm,adj_height_mm,peak_nits,edr_min_q16;bool hdr_allowed;const struct dcp_color_space *color_target;} panel;void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
+static bool dcp_fw_swap_has_edr(struct apple_dcp *d) {return d->fw_compat==DCP_FIRMWARE_V_26_6_DESKTOP;}
 static void dcp_queue_hotplug(void *con) {assert(con);notifications++;}
 ''' + helpers + dictionary + '\nstatic const u8 attributes[]={'+','.join(map(str,raw))+'};\n' + 'static const u8 product[]={'+','.join(map(str,product))+'};\n' + 'static const u8 minimal[]={'+','.join(map(str,minimal))+'};\n' + r'''
 int main(int argc, char **argv)
@@ -646,6 +647,8 @@ int main(int argc, char **argv)
     u64 generation=99;
     desktop.adt=(struct dcp_display_metadata){.manufacturer="APP",.product=0x616};
     /* A peak above the SDR range adds the HDR block: 1600 cd/m2 is code 160. */
+    d.panel.hdr_allowed=true;
+    assert(dcp_panel_offers_hdr(&d,0));
     d.panel.peak_nits=1600;
     const struct drm_edid *hdr=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);

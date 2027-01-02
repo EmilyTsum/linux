@@ -1796,8 +1796,19 @@ module_param(panel_hdr, int, 0444);
 MODULE_PARM_DESC(panel_hdr,
 		 "Offer HDR on the built-in panel: -1 when firmware can clear the layer-0 SDR curve (default), 0 never, 1 force HDR and allow unused SDR backlight range on compatible v27 panels");
 
-VISIBLE_IF_KUNIT void dcp_panel_init_edr(struct apple_dcp *dcp,
-					 const struct dcp_panel_adt *adt, int mode)
+/*
+ * Whether the firmware interface supports clearing a leftover layer-0 SDR
+ * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
+ * on layer 0, PQ content above about 10 nits renders as full white while
+ * software state reads back as expected.
+ */
+static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
+{
+	return dcp->v27_methods &&
+	       dcp->v27_methods[dcpep_v27_get_block_a120].tag[0];
+}
+
+static void dcp_panel_edr_limits(struct apple_dcp *dcp, const struct dcp_panel_adt *adt, int mode)
 {
 	struct dcp_panel *panel = &dcp->panel;
 	u32 maximum = dcp->brightness.maximum;
@@ -1840,6 +1851,29 @@ VISIBLE_IF_KUNIT void dcp_panel_init_edr(struct apple_dcp *dcp,
 	panel->edr_min_q16 = adt->lmin_product;
 	WRITE_ONCE(panel->peak_nits, maximum);
 	dev_dbg(dcp->dev, "panel EDR limited to SDR maximum of %u nits\n", maximum);
+}
+
+VISIBLE_IF_KUNIT void dcp_panel_init_edr(struct apple_dcp *dcp,
+					 const struct dcp_panel_adt *adt, int mode)
+{
+	struct dcp_panel *panel = &dcp->panel;
+
+	dcp_panel_edr_limits(dcp, adt, mode);
+	panel->hdr_allowed = dcp_panel_hdr_offer(mode, panel->edr_ceiling,
+						 dcp_panel_can_clear_curve(dcp));
+	if (panel->edr_ceiling && !panel->hdr_allowed)
+		dev_info(dcp->dev, "HDR on the built-in panel isn't offered: %s\n",
+			 mode ? "firmware cannot clear layer-0 SDR curve" : "panel_hdr=0");
+}
+
+/*
+ * Check the swap ABI after bind (14.7 discovers panel nits there). Only
+ * desktop 26.x can learn its peak after the connector is registered.
+ */
+static bool dcp_panel_offers_hdr(struct apple_dcp *dcp, u32 peak)
+{
+	return dcp->panel.hdr_allowed && dcp_has_panel(dcp) && dcp_fw_swap_has_edr(dcp) &&
+	       (peak || dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP);
 }
 
 /*
@@ -2048,6 +2082,7 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 	struct dcp_panel_identity *id = dcp->panel_identity;
 	struct dcp_display_metadata metadata;
 	const struct drm_edid *edid;
+	u32 peak;
 	u8 *raw;
 	size_t size;
 	unsigned long flags;
@@ -2064,11 +2099,12 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 	*generation = id->generation;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	/* PQ content is shown as EDR up to the peak (see dcp_edr_prepare()). */
-	if (READ_ONCE(dcp->panel.peak_nits)) {
-		metadata.pq = true;
+	peak = READ_ONCE(dcp->panel.peak_nits);
+	metadata.pq = peak && dcp_panel_offers_hdr(dcp, peak);
+	if (metadata.pq) {
 		metadata.static_metadata_type1 = true;
 		metadata.bt2020_rgb = true;
-		metadata.max_luminance = dcp->panel.peak_nits << 16;
+		metadata.max_luminance = peak << 16;
 		metadata.max_fall = metadata.max_luminance;
 		metadata.min_luminance = dcp->panel.edr_min_q16;
 	}
@@ -5681,43 +5717,11 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 	return dcp && (iomfb_is_m4(dcp) || dcp_v27_idle_cache_supported(dcp));
 }
 
-/*
- * Whether the firmware interface supports clearing a leftover layer-0 SDR
- * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
- * on layer 0, PQ content above about 10 nits renders as full white while
- * software state reads back as expected.
- */
-static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
-{
-	return dcp->v27_methods &&
-	       dcp->v27_methods[dcpep_v27_get_block_a120].tag[0];
-}
-
-/*
- * Whether to offer userspace HDR on @pdev's internal panel, shown as EDR.  The
- * panel has to have EDR headroom (see dcp_panel_init_edr()), and the
- * firmware interface has to be one whose swaps
- * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
- * (dcp_panel_edr_supported()).  By default, HDR is offered only when the
- * firmware can clear a leftover layer-0 SDR colour curve
- * (dcp_panel_can_clear_curve()); the panel_hdr parameter can override that.
- */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	/* On v27 both limits are known before registering the connector. */
-	bool able = dcp->fw_compat == DCP_FIRMWARE_V_27_0 ?
-		dcp_panel_edr_supported(dcp) :
-		dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) && dcp->panel.edr_ceiling;
-	bool offer = dcp_panel_hdr_offer(panel_hdr, able,
-					 dcp_panel_can_clear_curve(dcp));
 
-	if (able && !offer)
-		dev_info(dcp->dev,
-			 "HDR on the built-in panel isn't offered: %s\n",
-			 panel_hdr ? "firmware cannot clear layer-0 SDR curve" :
-				     "panel_hdr=0");
-	return offer;
+	return dcp_panel_offers_hdr(dcp, READ_ONCE(dcp->panel.peak_nits));
 }
 
 /* External connectors driven by iomfb_template support full colour selection. */

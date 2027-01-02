@@ -387,6 +387,8 @@ struct dcp_panel {
 	bool has_mini_led;
 	/// EDR uses only the unused SDR backlight range
 	bool edr_from_sdr;
+	/// panel_hdr policy permits advertising the panel's headroom
+	bool hdr_allowed;
 	/// minimum luminance for the synthetic HDR metadata in 16.16 nits
 	u32 edr_min_q16;
 	/// peak panel luminance in nits, for EDR (0 if unknown or no EDR headroom)

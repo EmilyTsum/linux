@@ -2819,6 +2819,60 @@ static void v27_sdr_edr_metadata_test(struct kunit *test)
 	}
 }
 
+static void v27_panel_hdr_offer_test(struct kunit *test)
+{
+	struct dcp_panel_adt adt = {
+		.has_edr_headroom = true,
+		.edr_potential_headroom = 16 << 16,
+		.lmax_product = 1600 * DCP_BL_NIT,
+	};
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct platform_device *pdev;
+	const struct drm_edid *edid;
+	u64 gen;
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	platform_set_drvdata(pdev, dcp);
+	spin_lock_init(&dcp->metadata.lock);
+	dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+	strscpy(dcp->panel_identity->adt.manufacturer, "APP");
+	dcp->panel.has_mini_led = true;
+
+	/* Native headroom and a valid peak alone must not enable either offer. */
+	for (int clear = 0; clear <= 1; clear++) {
+		dcp->v27_methods = iomfb_v27_methods(clear ? "27.2.0" : "27.0.0");
+		for (int mode = -1; mode <= 1; mode++) {
+			bool offer = mode > 0 || (mode < 0 && clear);
+
+			dcp_panel_init_edr(dcp, &adt, mode);
+			KUNIT_ASSERT_TRUE(test, dcp_panel_edr_supported(dcp));
+			KUNIT_EXPECT_EQ(test, dcp_panel_edr(pdev), offer);
+			edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &gen);
+			KUNIT_ASSERT_NOT_ERR_OR_NULL(test, edid);
+			KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+			KUNIT_EXPECT_EQ(test, drm_edid_raw(edid)->extensions, offer);
+			drm_edid_free(edid);
+		}
+	}
+
+	/* Only desktop firmware can supply a missing peak later. */
+	dcp->v27_methods = NULL;
+	adt.lmax_product = 0;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr(pdev));
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	dcp_panel_init_edr(dcp, &adt, 1);
+	KUNIT_EXPECT_TRUE(test, dcp_panel_edr(pdev));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_edr_supported(dcp));
+	edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &gen);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, edid);
+	KUNIT_EXPECT_EQ(test, drm_edid_raw(edid)->extensions, 0);
+	drm_edid_free(edid);
+}
+
 static void v27_sdr_edr_step(struct apple_dcp *dcp, u32 white, bool carries)
 {
 	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
@@ -2924,6 +2978,7 @@ static void v27_sdr_edr_restart_test(struct kunit *test)
 static void v27_sdr_edr_reject_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct iomfb_transaction tx = {};
 	struct iomfb_scanout_h17p *shown;
 	struct dcp_surface *primary = &dcp->swap.h17p.surf[0].base;
 
@@ -2933,6 +2988,8 @@ static void v27_sdr_edr_reject_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
 	shown->request.surf[0].base = *primary;
 	dcp->iomfb.scanout = shown;
+	dcp->iomfb.active = &tx;
+	spin_lock_init(&dcp->backlight.lock);
 	mutex_init(&dcp->iomfb.lock);
 	guard(mutex)(&dcp->iomfb.lock);
 
@@ -2943,6 +3000,28 @@ static void v27_sdr_edr_reject_test(struct kunit *test)
 	dcp->edr_sdr = 100 * DCP_BL_NIT;
 	primary->xfer_func = DCP_XFER_FUNC_SRGB;
 	primary->colorspace = DCP_COLORSPACE_P3_D65;
+
+	/* A rejected slider change gets only the backlight worker's retry. */
+	dcp->backlight.state.ready = true;
+	dcp->backlight.state.dirty = true;
+	dcp->backlight.state.level_q16 = 140 * DCP_BL_NIT;
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&dcp->backlight.state, true, &tx.backlight), 0);
+	tx.backlight_reserved = true;
+	v27_sdr_edr_step(dcp, 140, true);
+	KUNIT_EXPECT_EQ(test, dcp->edr_sdr, 140 * DCP_BL_NIT);
+	iomfb_present_failed_h17p(dcp);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_EXPECT_TRUE(test, tx.backlight_failed);
+	KUNIT_EXPECT_FALSE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_pending(dcp));
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 1040U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_sdr, 100 * DCP_BL_NIT);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_ramping);
+	KUNIT_EXPECT_EQ(test, dcp->edr_previous.retries, 0);
+
+	/* Without a reservation, EDR retries the lost step itself. */
+	tx = (struct iomfb_transaction){};
 	for (int i = 0; i <= DCP_BL_RETRY_MAX; i++) {
 		v27_sdr_edr_step(dcp, 100, false);
 		KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
@@ -3162,12 +3241,12 @@ static void v27_linear_fp16_scope_test(struct kunit *test)
  * the retained FP16 plane still has the old surface divisor. A full
  * replay can change both in the same transaction.
  */
-static void v27_fp16_retained_backlight_test(struct kunit *test)
+static void v27_retained_backlight(struct kunit *test, struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = v27_edr_test_dcp(test);
 	struct iomfb_transaction tx = {};
 	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
 	struct iomfb_scanout_h17p *shown;
+	u32 gain = dcp->edr_hm;
 	u64 nits;
 	u8 update;
 
@@ -3175,20 +3254,9 @@ static void v27_fp16_retained_backlight_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, shown);
 	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
-	shown->request.surf[0].base.format = DCP_FORMAT_AhGR;
-	shown->request.surf[0].base.xfer_func = DCP_XFER_FUNC_PQ;
-	shown->request.surf[0].base.colorspace = DCP_COLORSPACE_BT2020;
-	dcp->dev = drm_kunit_helper_alloc_device(test);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
-	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
-	dcp->main_display = true;
-	dcp->output_edr = true;
-	dcp->edr_sent = true;
-	dcp->edr_hm = 4000;
+	shown->request.surf[0].base = req->surf[0].base;
 	dcp->edr_sdr = 200 * DCP_BL_NIT;
 	dcp->edr_present_sdr = dcp->edr_sdr;
-	dcp->brightness.maximum = 600;
 	dcp->backlight.state.ready = true;
 	dcp->backlight.state.dirty = true;
 	dcp->backlight.state.level_q16 = 250 * DCP_BL_NIT;
@@ -3208,6 +3276,9 @@ static void v27_fp16_retained_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, update, 0);
 	KUNIT_EXPECT_EQ(test, nits, 0ULL);
 	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, gain);
+	KUNIT_EXPECT_EQ(test, dcp->edr_sdr, 200 * DCP_BL_NIT);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.dirty);
 	KUNIT_ASSERT_FALSE(test, tx.backlight_reserved);
 	KUNIT_EXPECT_EQ(test, dcp->backlight.last_frame, 0);
@@ -3230,6 +3301,33 @@ static void v27_fp16_retained_backlight_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
 	KUNIT_EXPECT_EQ(test, update, 0);
 	KUNIT_EXPECT_GT(test, dcp->backlight.last_frame, 0);
+}
+
+static void v27_fp16_retained_backlight_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+
+	dcp->dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	v27_surface_fixture(dcp, &dcp->swap.h17p);
+	dcp->swap.h17p.surf[0].base.format = DCP_FORMAT_AhGR;
+	dcp->brightness.maximum = 600;
+	dcp->edr_hm = 4000;
+	v27_retained_backlight(test, dcp);
+}
+
+static void v27_sdr_edr_cursor_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_sdr_panel(test);
+	struct dcp_surface *primary = &dcp->swap.h17p.surf[0].base;
+
+	/* The retained primary is already SDR, but its gain is still fading. */
+	primary->xfer_func = DCP_XFER_FUNC_SRGB;
+	primary->colorspace = DCP_COLORSPACE_P3_D65;
+	dcp->output_edr = false;
+	dcp->edr_sent = true;
+	dcp->edr_hm = 2000;
+	v27_retained_backlight(test, dcp);
 }
 
 static void v27_panel_edr_wind_down_test(struct kunit *test)
@@ -6712,6 +6810,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_sdr_edr_adt_test),
 	KUNIT_CASE(v27_sdr_edr_capability_test),
 	KUNIT_CASE(v27_sdr_edr_metadata_test),
+	KUNIT_CASE(v27_panel_hdr_offer_test),
+	KUNIT_CASE(v27_sdr_edr_cursor_test),
 	KUNIT_CASE(v27_sdr_edr_gain_test),
 	KUNIT_CASE(v27_sdr_edr_restart_test),
 	KUNIT_CASE(v27_sdr_edr_reject_test),
